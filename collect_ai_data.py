@@ -1,16 +1,16 @@
 """
 Consolidated DATA COLLECTION script for the GPR/WUI/EPU/TPU/GSCPI AI-
 mitigation panel project. Collects EVERY raw data series this project
-uses -- GDP, ICT investment, AI patents, AI investment, national,
+uses -- GDP, ICT investment, AI investment, national,
 semiconductor, MSCI World, and STOXX Europe 600 equity indices, all
 five global shock series (WUI, GPR, EPU, TPU, GSCPI), and the AI/ICT-
 related HS export data -- and writes them all into a single local
 workbook, ai_data.xlsx, with exactly the sheet structure the rest of
 this project's scripts (the local-data modeling scripts) expect: gdp,
-ict_inv, ai_patent, ai_inv, index_nat, index_sox, index_msci,
+ict_inv, ai_inv, index_nat, index_sox, index_msci,
 index_stoxx600, hs_export, eur_export, wui, gpr, epu, tpu, gscpi, com,
 trade_openness, population_growth, productivity_growth, gdp_per_capita,
-infl, support.
+infl, support, support ext.
 
 THIS SCRIPT DOES NOT MODEL ANYTHING: no panel construction, no local
 projections, no IRFs, no regressions, no charts. It is purely a data-
@@ -33,11 +33,40 @@ FUTURE-PROOFING, stated honestly (what is and isn't automatic here):
   - State Aid's end year is inferred from the live Scoreboard export.
     The latest year is included once all configured countries are
     present; an incomplete newest release is reported and temporarily
-    excluded rather than creating an accidentally unbalanced panel.
-  - The local AI-patents/AI-investment files (from cat.eto.tech, no
-    scriptable API exists) have the same limitation and the same kind
-    of staleness check -- a warning fires if the local file's most
-    recent year is more than 2 years behind today.
+    excluded. Earlier unavailable observations are reported as gaps.
+  - Extended government support uses Eurostat annual general-government
+    expenditure (D3PAY + D92PAY + D99PAY) and nominal GDP. It requests
+    all years from 2000 through the current calendar year and includes
+    the latest available annual observations, without extrapolating
+    incomplete annual data. It uses D9PAY, the officially reported
+    equivalent of D92PAY + D99PAY, when component detail is unavailable.
+  - AI incoming investment counts are downloaded automatically from
+    ETO's Country Activity Tracker Investment / All AI fields /
+    Changes over time view on every run. The script first retrieves
+    the public website data that powers that graph, dynamically
+    discovering the current versioned assets; if that layout changes,
+    it falls back to the tracker's own CSV download button via a
+    headless Playwright browser. NOT disclosed/estimated USD values.
+    No prepared CSV is required. Playwright and, if necessary,
+    Chromium are installed only if the browser fallback is needed.
+    ETO's source-year coverage is retained as published and reported;
+    the latest year may be incomplete. AI investment shares use Q4 GDP
+    where available, otherwise the latest valid quarter in the same year
+    and country; direct Excel references are refreshed on every run.
+  - ict_inv column J (ict_share_gdp) and hs_export column M (share_gdp)
+    are live Excel formulas dividing the existing ICT investment and
+    selected HS export numerators by the sum of Q1-Q4 GDP from the
+    gdp sheet for the same country and year. Incomplete GDP years are
+    left blank until all four quarters are available. GDP is real GDP
+    (chain-linked volumes, million EUR); ICT investment is in current-
+    price million EUR and HS exports in EUR (converted consistently
+    in the denominator). Thus these are ratios to the existing real
+    GDP series, not conventional nominal-GDP shares.
+  - Six additional national indices use publicly available actual
+    index histories rather than unverified Yahoo symbols or ETFs;
+    optional index_<ISO2>.csv files override a source when necessary.
+    SAX uses the official Bratislava exchange CSV first; a stale
+    secondary or local series triggers a warning.
   - AMECO EC-forecast vintages are handled by the SEPARATE
     collect_ec_forecast_data.py script, not this one -- see that
     script's own docstring for its (also only partially automatable)
@@ -46,7 +75,7 @@ FUTURE-PROOFING, stated honestly (what is and isn't automatic here):
 CONSOLIDATES (fetch logic extracted essentially verbatim, not
 rewritten, from each source script -- see each function's docstring
 for its original provenance):
-    ai_model_WUI_pat_inv.py    -> WUI, GDP, AI patents/investment,
+    ai_model_WUI_pat_inv.py    -> WUI, GDP, AI investment,
                                    national + semiconductor indices
     ai_model_GPR_pat_inv.py    -> GPR
     ..._TPU_pure_cum.py        -> TPU, ICT investment share
@@ -54,10 +83,8 @@ for its original provenance):
     ..._GSCPI_pure_cum.py      -> GSCPI
     hs_export.py               -> AI/ICT-related HS2022 export data (Comext)
 
-LOCAL FILES REQUIRED next to this script (not fetched over the
-network): eto_patent.csv, eto_inv.csv (ETO/CSET Country Activity
-Tracker direct exports -- see fetch_ai_patents()/fetch_ai_investment()
-docstrings for exactly where to get them).
+No pre-supplied ETO CSV files are needed. Optional index_<ISO2>.csv
+files remain supported for national equity indices.
 """
 
 import sys
@@ -73,7 +100,8 @@ import html
 import re
 from http.cookies import SimpleCookie
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, quote, urlencode
+from urllib.request import urlopen
 
 
 def install_if_needed(package, import_name=None):
@@ -99,13 +127,23 @@ import requests
 import websocket
 
 # ----------------------------------------------------------------------
-# 0. CONFIG (identical across all six source scripts -- verified --
-#    EXTENDED here with Ireland, Finland, and Portugal)
+# 0. CONFIG -- 20 countries; output order matches the reference workbook
+#    (alphabetical by ISO2 country code, not by English country name).
 # ----------------------------------------------------------------------
 
-COUNTRIES = ["NL", "DE", "FR", "IT", "ES", "BE", "AT", "IE", "FI", "PT"]
-                                    # euro-area panel + Ireland, Finland,
-                                    # Portugal
+COUNTRY_NAME_MAP = {
+    "AT": "Austria", "BE": "Belgium", "CY": "Cyprus", "DE": "Germany",
+    "EE": "Estonia", "ES": "Spain", "FI": "Finland", "FR": "France",
+    "GR": "Greece", "HR": "Croatia", "IE": "Ireland", "IT": "Italy",
+    "LT": "Lithuania", "LU": "Luxembourg", "LV": "Latvia", "MT": "Malta",
+    "NL": "Netherlands", "PT": "Portugal", "SI": "Slovenia", "SK": "Slovakia",
+}
+COUNTRIES = sorted(COUNTRY_NAME_MAP)
+# Ordinary Eurostat dissemination datasets use EL for Greece; Comext
+# reporter codes and the workbook use GR (both verified in live API probes).
+EUROSTAT_GEOS = ["EL" if code == "GR" else code for code in COUNTRIES]
+EUROSTAT_TO_ISO2 = {"EL": "GR"}
+
 SAMPLE_START = "2000-01-01"
 # SAMPLE_END is now DYNAMIC (today + a small forward buffer), not a
 # hardcoded date -- confirmed both usages of SAMPLE_END below (Yahoo
@@ -119,42 +157,62 @@ SAMPLE_START = "2000-01-01"
 SAMPLE_END = (datetime.date.today() + datetime.timedelta(days=32)).isoformat()
 EUROSTAT_BASE = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data"
 
-OUTPUT_FILE = Path(__file__).resolve().parent / "ai_data.xlsx"
+SCRIPT_DIR = Path(__file__).resolve().parent
+OUTPUT_FILE = SCRIPT_DIR / "ai_data.xlsx"
 
-LOCAL_AI_PATENTS_FILE = "eto_patent.csv"
-LOCAL_AI_INVESTMENT_FILE = "eto_inv.csv"
-# ^ ETO/CSET Country Activity Tracker's own direct CSV exports
-# (cat.eto.tech, "Patent" and "Investment" datasets respectively), saved
-# locally next to this script. IMPORTANT: these local files must
-# themselves be RE-EXPORTED from cat.eto.tech with Ireland, Finland,
-# and Portugal ADDED to the country selection in the tool's own URL --
-# this script cannot add countries to data that was already exported
-# without them; see fetch_ai_patents()/fetch_ai_investment()'s
-# docstrings for the exact URL to re-export from.
-
-COUNTRY_NAME_MAP = {
-    "AT": "Austria", "BE": "Belgium", "DE": "Germany", "ES": "Spain",
-    "FR": "France", "IT": "Italy", "NL": "Netherlands",
-    "IE": "Ireland", "FI": "Finland", "PT": "Portugal",
-}  # this project's ISO2 codes -> the full English country names used in
-   # the ETO CAT exports' "Country" column
+# Open the public CAT investment time-series view directly. The tracker
+# may additionally preselect a country group; filter its export to exactly
+# the configured country names before constructing the workbook sheet.
+ETO_COUNTRY_QUERY = quote(",".join(COUNTRY_NAME_MAP[c] for c in COUNTRIES))
+ETO_INVESTMENT_URL = (
+    f"https://cat.eto.tech/?countries={ETO_COUNTRY_QUERY}"
+    "&dataset=Investment&expanded=Changes-over-time"
+)
+ETO_TIMEOUT_MS = 120_000
 
 NATIONAL_INDEX_TICKERS = {
+    "AT": "^ATX",        # ATX, Vienna
+    "BE": "^BFX",        # BEL 20, Brussels
+    "DE": "^GDAXI",      # DAX, Frankfurt
+    "EE": "^OMXT",       # OMX Tallinn Gross Index
+    "ES": "^IBEX",       # IBEX 35, Madrid
+    "FI": "^OMXH25",     # OMX Helsinki 25
+    "FR": "^FCHI",       # CAC 40, Paris
+    "GR": "GD.AT",       # Athens Composite Index
+    "IE": "^ISEQ",       # ISEQ All Share, Dublin
+    "IT": "FTSEMIB.MI",  # FTSE MIB, Milan
+    "LT": "^OMXVGI",     # OMX Vilnius Gross Index
+    "LV": "^OMXRGI",     # OMX Riga Gross Index
     "NL": "^AEX",        # AEX, Amsterdam
-    "DE": "^GDAXI",       # DAX, Frankfurt
-    "FR": "^FCHI",        # CAC 40, Paris
-    "IT": "FTSEMIB.MI",   # FTSE MIB, Milan
-    "ES": "^IBEX",        # IBEX 35, Madrid
-    "BE": "^BFX",         # BEL 20, Brussels
-    "AT": "^ATX",         # ATX, Vienna
-    "IE": "^ISEQ",        # ISEQ All Share, Dublin
-    "FI": "^OMXH25",      # OMX Helsinki 25
-    "PT": "PSI20.LS",      # PSI, Lisbon -- NOT "^PSI20": that symbol is
-                           # stale/discontinued on Yahoo Finance since the
-                           # index's 2021 rename from "PSI-20" to "PSI";
-                           # "PSI20.LS" is the currently actively-quoted
-                           # ticker (confirmed via live 2025/2026 data)
+    "PT": "PSI20.LS",    # PSI, Lisbon (not the discontinued ^PSI20)
 }
+
+# Actual headline indices, NOT ETF proxies. No Yahoo Finance index
+# ticker was verified for the six exchanges below. Use the public
+# historical index chart on CountryEconomy, with the Bratislava Stock
+# Exchange's own CSV used in preference for SAX. An exchange-supplied
+# local CSV can override any source. The second tuple element is the name saved in the ticker
+# column of index_nat, so there is no change to the workbook schema.
+COUNTRYECONOMY_INDICES = {
+    "CY": ("cyprus", "CSE", "https://www.cse.com.cy/"),
+    "HR": ("croatia", "CROBEX", "https://zse.hr/en/indeks-366/365?isin=HRZB00ICBEX6&tab=stock_news"),
+    "LU": ("luxembourg", "LUXX", "https://www.luxse.com/market-overview/luxse-index/45"),
+    "MT": ("malta", "MSE", "https://www.borzamalta.com.mt/publications-and-statistics?category=11"),
+    "SI": ("slovenia", "SBITOP", "https://ljse.si/si/indeks/365?isin=SI0026109882&tab=index_history"),
+    "SK": ("slovakia", "SAX", "https://www.bsse.sk/bcpb/en/indices/sax-index/"),
+}
+# Same official Nasdaq benchmarks published on FRED, if Yahoo does not
+# return daily data. FRED's history may start later than Yahoo's.
+FRED_NATIONAL_INDICES = {
+    "EE": "NASDAQOMXTGI", "LV": "NASDAQOMXRGI", "LT": "NASDAQOMXVGI",
+}
+GREECE_INDEX_FALLBACK = "greece"  # ASE General Index (same as GD.AT)
+# If index_<ISO2>.csv is present next to the script, it takes precedence
+# for that country. It must contain Date (YYYY-MM-DD) and Close columns
+# holding the SAME index's actual daily or quarter-end closing levels.
+# Export the full history from the relevant stock exchange, not an ETF.
+# For SK, use the Bratislava Stock Exchange CSV first; the CountryEconomy
+# SAX fallback ended on 2025-03-31 when checked in December 2026.
 
 HS_CODES = [
     "847150", "847180", "847330",  # computer processing units, other
@@ -168,11 +226,15 @@ HS_CODES = [
                                     # displays (and their parts/accessories)
 ]
 ISO3_TO_ISO2 = {
-    "NLD": "NL", "DEU": "DE", "FRA": "FR", "ITA": "IT",
-    "ESP": "ES", "BEL": "BE", "AUT": "AT",
-    "IRL": "IE", "FIN": "FI", "PRT": "PT",
+    "AUT": "AT", "BEL": "BE", "CYP": "CY", "DEU": "DE",
+    "EST": "EE", "ESP": "ES", "FIN": "FI", "FRA": "FR",
+    "GRC": "GR", "HRV": "HR", "IRL": "IE", "ITA": "IT",
+    "LTU": "LT", "LUX": "LU", "LVA": "LV", "MLT": "MT",
+    "NLD": "NL", "PRT": "PT", "SVN": "SI", "SVK": "SK",
 }
-COUNTRIES_ISO3 = list(ISO3_TO_ISO2.keys())
+COUNTRIES_ISO3 = [iso3 for iso3, iso2 in ISO3_TO_ISO2.items()]
+assert set(ISO3_TO_ISO2.values()) == set(COUNTRIES)
+assert set(NATIONAL_INDEX_TICKERS) | set(COUNTRYECONOMY_INDICES) == set(COUNTRIES)
 
 # European Commission State Aid Scoreboard (Qlik public dashboard).
 STATE_AID_START_YEAR = 2000
@@ -270,7 +332,10 @@ def eurostat_json_to_df(dataset, params, base_url=None):
             f"filter values against these): {available}"
         )
 
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if "geo" in df.columns:
+        df["geo"] = df["geo"].replace(EUROSTAT_TO_ISO2)
+    return df
 
 
 def _comext_dimension_categories(dataset, params, base_url):
@@ -951,7 +1016,7 @@ def fetch_gdp_level():
         "na_item": "B1GQ",
         "unit": "CLV10_MEUR",
         "s_adj": "SCA",
-        "geo": COUNTRIES,
+        "geo": EUROSTAT_GEOS,
         "sinceTimePeriod": "2000-Q1",
     }
     df = eurostat_json_to_df("namq_10_gdp", params)
@@ -1028,15 +1093,15 @@ def fetch_ict_investment_share():
     """
     params_num = {
         "format": "JSON", "unit": "CP_MEUR", "nace_r2": "TOTAL",
-        "asset10": ["N1132G", "N1173G"], "geo": COUNTRIES, "sinceTimePeriod": "2000",
+        "asset10": ["N1132G", "N1173G"], "geo": EUROSTAT_GEOS, "sinceTimePeriod": "2000",
     }
     params_den = {
         "format": "JSON", "unit": "CP_MEUR", "nace_r2": "TOTAL",
-        "asset10": "N11G", "geo": COUNTRIES, "sinceTimePeriod": "2000",
+        "asset10": "N11G", "geo": EUROSTAT_GEOS, "sinceTimePeriod": "2000",
     }
     params_sector_j = {
         "format": "JSON", "unit": "CP_MEUR", "nace_r2": "J",
-        "asset10": ["N112G", "N117G", "N1173G"], "geo": COUNTRIES, "sinceTimePeriod": "2000",
+        "asset10": ["N112G", "N117G", "N1173G"], "geo": EUROSTAT_GEOS, "sinceTimePeriod": "2000",
     }
     raw_num = eurostat_json_to_df("nama_10_a64_p5", params_num)
     raw_den = eurostat_json_to_df("nama_10_a64_p5", params_den)
@@ -1120,138 +1185,317 @@ def fetch_ict_investment_share():
 
 
 # ----------------------------------------------------------------------
-# 4. ETO/CSET AI patents and AI investment (local files)
+# 4. ETO/CSET AI investment -- automatic download from the public tracker
 # ----------------------------------------------------------------------
 
-def fetch_ai_patents():
+def _eto_js_object(text, start):
+    """Extract one balanced object literal from a PUBLIC static JS data
+    bundle. Account for quoted strings/escapes; never execute website JS."""
+    if start >= len(text) or text[start] != "{":
+        raise ValueError("ETO object opening brace not found")
+    depth = 0
+    quote_char = None
+    escaped = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if quote_char is not None:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote_char:
+                quote_char = None
+        elif c in ('"', "'"):
+            quote_char = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i+1]
+    raise ValueError("ETO data object is incomplete")
+
+
+def _eto_object_property(text, key):
+    """Find a named object property in the serialized graph data."""
+    key_pattern = r'(?:"' + re.escape(key) + r'"|\b' + re.escape(key) + r'\b)'
+    matches = list(re.finditer(r'(?:^|[,{])\s*' + key_pattern + r'\s*:\s*\{', text))
+    if len(matches) != 1:
+        raise ValueError(f"ETO expected a unique {key!r} data object, found {len(matches)}")
+    return _eto_js_object(text, matches[0].end()-1)
+
+
+def _parse_eto_public_graph_bundle(text):
+    """Read only Investment -> All -> country -> Incoming investment counts.
+
+    ETO's static graph data uses x (years) and y (counts) arrays. Return
+    the same wide Country/Metric/year table shape as the official CSV,
+    but only for the precise count metric and the configured countries.
     """
-    Annual AI-related PATENT APPLICATIONS per country. Source: ETO/CSET
-    Country Activity Tracker (cat.eto.tech, dataset=Patent), exported
-    locally as LOCAL_AI_PATENTS_FILE. From ai_model_WUI_pat_inv.py.
+    investment = _eto_object_property(text, "Investment")
+    all_ai = _eto_object_property(investment, "All")
+    rows = []
+    for country in COUNTRIES:
+        name = COUNTRY_NAME_MAP[country]
+        country_data = _eto_object_property(all_ai, name)
+        counts = _eto_object_property(country_data, "Incoming investment counts")
+        years_match = re.search(r'(?:^|[,{])\s*"?x"?\s*:\s*(\[[^\]]*\])', counts)
+        values_match = re.search(r'(?:^|[,{])\s*"?y"?\s*:\s*(\[[^\]]*\])', counts)
+        if not years_match or not values_match:
+            raise ValueError(f"ETO graph data for {name} has no x/y arrays")
+        years = json.loads(years_match.group(1))
+        values = json.loads(values_match.group(1))
+        if (not years or len(years) != len(values)
+                or len(years) != len(set(years))
+                or any(not isinstance(year, int) or not 1900 <= year <= 2100
+                       for year in years)):
+            raise ValueError(f"Invalid ETO year/count arrays for {name}")
+        row = {"Country": name, "Metric": "Incoming investment counts"}
+        row.update({str(year): value for year, value in zip(years, values)})
+        rows.append(row)
+    result = pd.DataFrame(rows)
+    years = sorted((col for col in result.columns if col.isdigit()), key=int)
+    return result[["Country", "Metric"] + years]
+
+
+def _fetch_eto_public_graph_data():
+    """Fetch the tracker graph's current PUBLIC, versioned web assets.
+
+    The ETO website currently uses Gatsby/Webpack. Find its current runtime
+    and index component (their hashed filenames change on each release),
+    resolve the lazy chunk filenames from the runtime mapping, and look for
+    the one containing the graph data. This is not a documented stable API,
+    so the caller falls back to the actual CSV export UI if the asset layout
+    changes. No pinned historical data or hardcoded release hash is used.
     """
-    if not os.path.exists(LOCAL_AI_PATENTS_FILE):
-        raise FileNotFoundError(
-            f"fetch_ai_patents: local file '{LOCAL_AI_PATENTS_FILE}' not "
-            "found next to this script. Export it from "
-            "https://cat.eto.tech/?countries=Belgium%2CFrance%2CGermany%2CItaly%2CNetherlands%2CAustria%2CSpain%2CIreland%2CFinland%2CPortugal"
-            "&dataset=Patent and save it under this filename."
-        )
+    def get_public_asset(path):
+        url = urljoin(ETO_INVESTMENT_URL, path)
+        if urlparse(url).hostname != "cat.eto.tech":
+            raise ValueError(f"Unexpected ETO asset host: {url}")
+        return _requests_get_with_retry(url, timeout=60, max_retries=2).text
 
-    df = pd.read_csv(LOCAL_AI_PATENTS_FILE, encoding="utf-8-sig")
+    page = get_public_asset(ETO_INVESTMENT_URL)
+    runtime_match = re.search(r'(/webpack-runtime-[a-zA-Z0-9]+\.js)', page)
+    component_match = re.search(r'(/component---src-pages-index-js-[a-zA-Z0-9]+\.js)', page)
+    if not runtime_match or not component_match:
+        raise ValueError("ETO's public site asset names have changed")
+    runtime = get_public_asset(runtime_match.group(1))
+    component = get_public_asset(component_match.group(1))
 
-    cols_upper = {str(c).strip().upper(): c for c in df.columns}
-    country_col = cols_upper.get("COUNTRY")
-    metric_col = cols_upper.get("METRIC")
-    if country_col is None or metric_col is None:
-        raise ValueError(
-            "fetch_ai_patents: expected columns 'Country' and 'Metric' "
-            f"not found. Actual columns: {list(df.columns)}."
-        )
+    # Webpack currently maps lazy chunk IDs to an optional name plus a
+    # content hash, e.g. <name>-<hash>.js. Read both maps from the live
+    # runtime instead of hardcoding any version or asset filename.
+    mapping = re.search(
+        r'\.u\s*=\s*function\([^)]*\)\s*\{\s*return\s*'
+        r'\(\{([^{}]*)\}\[[^\]]+\]\|\|[^)]+\)\s*\+\s*"-"\s*\+\s*'
+        r'\{([^{}]*)\}\[[^\]]+\]\s*\+\s*"\.js"', runtime)
+    if not mapping:
+        raise ValueError("ETO's public chunk-filename mapping has changed")
+    names = dict(re.findall(r'(\d+)\s*:\s*"([\w-]+)"', mapping.group(1)))
+    hashes = dict(re.findall(r'(\d+)\s*:\s*"([a-fA-F0-9]+)"', mapping.group(2)))
+    chunk_ids = list(dict.fromkeys(re.findall(r'\.e\(\s*(\d+)\s*\)', component)))
+    if not chunk_ids:
+        raise ValueError("ETO's chart data chunks could not be located")
+    # Prefer the currently used chart chunk if still present, but do not
+    # rely on the numeric ID or filename remaining unchanged.
+    chunk_ids.sort(key=lambda c: c != "515")
+    failures = []
+    for chunk_id in chunk_ids:
+        if chunk_id not in hashes:
+            continue
+        chunk_path = f"/{names.get(chunk_id, chunk_id)}-{hashes[chunk_id]}.js"
+        chunk = get_public_asset(chunk_path)
+        if '"Incoming investment counts"' not in chunk:
+            continue
+        try:
+            result = _parse_eto_public_graph_bundle(chunk)
+            print(f"  [diagnostic] ETO live graph data from {chunk_path}: "
+                  f"{len(result)} countries, {len(result.columns)-2} year columns.")
+            return result
+        except (ValueError, KeyError, TypeError) as exc:
+            failures.append(str(exc))
+    raise ValueError("ETO live count graph was not found in the public assets: "
+                     + "; ".join(failures))
 
-    year_cols = [c for c in df.columns
-                 if c not in (country_col, metric_col) and str(c).strip().isdigit()]
-    if not year_cols:
-        raise ValueError(
-            "fetch_ai_patents: no year-like columns found. "
-            f"Actual columns: {list(df.columns)}."
-        )
 
-    metric_values = set(df[metric_col].astype(str).str.strip())
-    target_metric = next(
-        (m for m in metric_values if m.strip().lower() == "patent applications"), None
-    )
-    if target_metric is None:
-        raise ValueError(
-            "fetch_ai_patents: 'Patent applications' not found in the "
-            f"'{metric_col}' column. Actual values present: {sorted(metric_values)}."
-        )
+def _download_eto_investment_export():
+    """Prefer a direct data fetch; use the live public CSV UI if needed."""
+    print(f"  Fetching ETO investment counts from {ETO_INVESTMENT_URL}")
+    try:
+        return _fetch_eto_public_graph_data()
+    except requests.exceptions.HTTPError as exc:
+        # Do not try another access method if the site denies access.
+        if exc.response is not None and exc.response.status_code in (401, 403, 429):
+            raise
+        print(f"  [!] ETO direct data download unavailable ({exc}); using the CSV export.")
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as exc:
+        print(f"  [!] ETO direct data layout unavailable ({exc}); using the CSV export.")
+    return _download_eto_investment_via_browser()
 
-    df_apps = df[df[metric_col].astype(str).str.strip() == target_metric].copy()
 
-    long = df_apps.melt(id_vars=[country_col], value_vars=year_cols,
-                         var_name="year", value_name="ai_patents")
-    long = long.rename(columns={country_col: "entity_name"})
-    long["ai_patents"] = pd.to_numeric(long["ai_patents"], errors="coerce")
-    long["year"] = pd.to_numeric(long["year"], errors="coerce").astype("Int64")
+def _launch_eto_browser(playwright):
+    """Use a managed Chromium or an installed Chrome/Edge; install Chromium
+    once if no supported browser is already available."""
+    from playwright.sync_api import Error as PlaywrightError
 
-    inv_map = {v: k for k, v in COUNTRY_NAME_MAP.items()}
-    raw_entity_names = set(long["entity_name"].unique())
-    long_filtered = long[long["entity_name"].isin(inv_map.keys())].copy()
-    long_filtered["country"] = long_filtered["entity_name"].map(inv_map)
+    failures = []
+    for channel in (None, "chrome", "msedge"):
+        try:
+            options = {"headless": True}
+            if channel is not None:
+                options["channel"] = channel
+            return playwright.chromium.launch(**options)
+        except PlaywrightError as exc:
+            failures.append(f"{channel or 'Chromium'}: {exc}")
 
-    found = set(long_filtered["country"].unique())
-    missing = set(COUNTRIES) - found
-    if missing:
-        raise ValueError(
-            f"fetch_ai_patents: no rows found for {missing} (ISO2 codes) -- "
-            f"expected entity names {[COUNTRY_NAME_MAP[m] for m in missing]} "
-            f"were not present. Actual entity names in the file: {sorted(raw_entity_names)}."
-        )
+    print("  Installing Playwright's Chromium browser (first use)...")
+    try:
+        subprocess.check_call([sys.executable, "-m", "playwright",
+                               "install", "chromium"])
+        return playwright.chromium.launch(headless=True)
+    except (subprocess.CalledProcessError, PlaywrightError) as exc:
+        raise RuntimeError(
+            "ETO investment download could not start a browser. "
+            "Check your Internet connection and browser installation. "
+            "Playwright's browser can also be installed using "
+            f'"{sys.executable}" -m playwright install chromium. '
+            f"Browser launch errors: {'; '.join(failures)}"
+        ) from exc
 
-    long_filtered = long_filtered.dropna(subset=["ai_patents", "year"]).sort_values(
-        ["country", "year"]
-    )
-    if long_filtered.empty:
-        raise ValueError("fetch_ai_patents: zero valid rows remain after filtering.")
 
-    by_year_total = long_filtered.groupby("year")["ai_patents"].sum()
-    near_zero_years = by_year_total[by_year_total <= 300].index.tolist()
-    if near_zero_years:
-        print(f"  [!] fetch_ai_patents: years {near_zero_years} have near-zero "
-              f"total patent applications -- likely INCOMPLETE due to reporting "
-              f"lag, not genuine zero activity.")
+def _download_eto_investment_via_browser():
+    """Download the same CSV available via CAT's public Changes over time
+    Download button, reading it before the temporary browser session closes.
+    No fixed local filename, manually prepared file, or private API is used.
 
-    print(f"  [diagnostic] AI patent applications: {len(long_filtered)} "
-          f"country-year rows across {long_filtered['country'].nunique()} "
-          f"countries, years {int(long_filtered['year'].min())}-"
-          f"{int(long_filtered['year'].max())}.")
-    # STALENESS CHECK: this is a LOCAL file the user exports by hand
-    # from cat.eto.tech -- no automatic download exists (ETO/CSET does
-    # not offer a stable, scriptable API for this), so this cannot be
-    # made fully future-proof either. What CAN be automated is flagging
-    # when the local export itself looks stale relative to today.
-    latest_year = int(long_filtered["year"].max())
-    if datetime.date.today().year - latest_year > 2:
-        print(f"  [!] WARNING: the local file's most recent year ({latest_year}) is "
-              f"more than 2 years behind today ({datetime.date.today().year}) -- this "
-              f"local export from cat.eto.tech may be stale. Consider re-exporting a "
-              f"current version and replacing LOCAL_AI_PATENTS_FILE.")
+    The Investment dataset, requested country list and expanded view are
+    selected by URL. Verify the default All AI fields setting, then wait
+    for the export control to load. The download includes every graph
+    metric, so fetch_ai_investment selects only Incoming investment counts.
+    """
+    install_if_needed("playwright")
+    from playwright.sync_api import sync_playwright, Error as PlaywrightError
 
-    return long_filtered[["country", "year", "ai_patents"]]
+    print(f"  Downloading ETO investment time-series export from {ETO_INVESTMENT_URL}")
+    try:
+        with sync_playwright() as playwright:
+            browser = _launch_eto_browser(playwright)
+            try:
+                context = browser.new_context(accept_downloads=True)
+                page = context.new_page()
+                page.set_default_timeout(ETO_TIMEOUT_MS)
+                response = page.goto(ETO_INVESTMENT_URL,
+                                     wait_until="domcontentloaded",
+                                     timeout=ETO_TIMEOUT_MS)
+                if response is not None and response.status >= 400:
+                    raise RuntimeError(f"ETO tracker returned HTTP {response.status}")
+
+                page.get_by_role(
+                    "combobox", name=re.compile(r"Dataset\s+Investment", re.I)
+                ).wait_for(state="visible")
+                page.get_by_role(
+                    "combobox", name=re.compile(r"Application field\s+All AI fields", re.I)
+                ).wait_for(state="visible")
+
+                region = page.get_by_role("region", name="Changes over time", exact=True)
+                # The URL normally expands this section. If a future version
+                # no longer honors 'expanded', use the visible section toggle.
+                if not region.is_visible():
+                    toggle = page.get_by_role("button", name="Changes over time", exact=True)
+                    toggle.wait_for(state="visible")
+                    if toggle.get_attribute("aria-expanded") != "true":
+                        toggle.click()
+                region.wait_for(state="visible")
+                # The current UI has a role=button wrapper around a native
+                # Download button. Target the actual innermost control.
+                button = region.get_by_role("button", name="Download", exact=True).last
+                button.wait_for(state="visible")
+                with page.expect_download(timeout=ETO_TIMEOUT_MS) as download_info:
+                    button.click()
+                download = download_info.value
+                failure = download.failure()
+                if failure:
+                    raise RuntimeError(f"ETO CSV download failed: {failure}")
+                # Playwright owns the download file and deletes it when the
+                # context closes. Read it now; nothing is left in SCRIPT_DIR.
+                df = pd.read_csv(download.path(), encoding="utf-8-sig")
+                print(f"  [diagnostic] ETO live export: {len(df)} raw rows, "
+                      f"{len(df.columns)} columns.")
+                return df
+            finally:
+                browser.close()
+    except (PlaywrightError, OSError, pd.errors.ParserError,
+            pd.errors.EmptyDataError, UnicodeError) as exc:
+        raise RuntimeError(
+            "Could not download/read the live ETO investment export. "
+            "The existing workbook has not been overwritten. Check your "
+            "connection or whether the CAT export interface has changed: "
+            f"{ETO_INVESTMENT_URL}"
+        ) from exc
+
+
+def _ai_inv_gdp_lookup(gdp_df):
+    """Select the latest valid GDP quarter in each country-year.
+
+    Return the selected GDP level and the matching one-based Excel row
+    number (including the header). Q4 is preferred whenever available;
+    otherwise use the latest available quarter of THAT SAME year, never
+    a different country or year. The positions describe the actual GDP
+    DataFrame order supplied by the caller, independent of its index.
+    """
+    lookup = gdp_df[["country", "quarter", "gdp_level"]].copy().reset_index(drop=True)
+    lookup["gdp_excel_row"] = lookup.index + 2
+    lookup["gdp_quarter"] = pd.PeriodIndex(lookup["quarter"], freq="Q")
+    lookup["year"] = lookup["gdp_quarter"].dt.year
+    lookup["gdp_level"] = pd.to_numeric(lookup["gdp_level"], errors="coerce")
+    lookup = lookup[lookup["gdp_quarter"].notna()
+                    & np.isfinite(lookup["gdp_level"])
+                    & (lookup["gdp_level"] > 0)].copy()
+    if lookup.duplicated(["country", "gdp_quarter"]).any():
+        raise ValueError("ai_inv: duplicate country-quarter GDP observations.")
+    lookup = (lookup.sort_values(["country", "gdp_quarter"], kind="stable")
+              .drop_duplicates(["country", "year"], keep="last"))
+    return lookup[["country", "year", "gdp_quarter", "gdp_level", "gdp_excel_row"]]
+
+
+def _write_ai_investment_formulas(worksheet, ai_df, gdp_df):
+    """Write editable, cross-sheet GDP references and correct cached values."""
+    col_d = list(ai_df.columns).index("share")
+    gdp_lookup = _ai_inv_gdp_lookup(gdp_df).set_index(["country", "year"])
+    for i, row in enumerate(ai_df.itertuples(index=False)):
+        excel_row = i + 2
+        key = (row.country, int(row.year))
+        if key not in gdp_lookup.index:
+            # No valid GDP within this country-year: keep D blank, not zero.
+            continue
+        gdp = gdp_lookup.loc[key]
+        gdp_row = int(gdp["gdp_excel_row"])
+        formula = f"=(C{excel_row}/gdp!C{gdp_row})*1000"
+        # Compute the cache from exactly the referenced GDP observation.
+        cached_share = float(row.ai_investment / gdp["gdp_level"] * 1000)
+        worksheet.write_formula(i + 1, col_d, formula, value=cached_share)
 
 
 def fetch_ai_investment(gdp_df):
     """
     Annual AI-related INCOMING INVESTMENT COUNTS per country. Source:
     ETO/CSET Country Activity Tracker (cat.eto.tech, dataset=Investment),
-    exported locally as LOCAL_AI_INVESTMENT_FILE. From
-    ai_model_WUI_pat_inv.py.
+    downloaded automatically from its Changes over time graph (all AI
+    fields), using its CSV export as a fallback. The original count-based
+    metric is unchanged.
 
-    ALSO computes a "share" column: ai_investment divided by that
-    country-year's Q4 (fourth-quarter) GDP level specifically (from
-    gdp_df, the same DataFrame fetch_gdp_level() returns), times 1000
-    -- following the CURRENT reference workbook's own D2/D3 cells
-    exactly: "=(C2/gdp!C65)*1000" and "=(C3/gdp!C69)*1000", i.e. a
-    direct reference to that one Q4 cell, NOT an average across all 4
-    quarters (an earlier version of this function used AVERAGE() over
-    the full year -- confirmed superseded by checking the reference
-    workbook directly: C65 is AT/2015Q4, matching D2's own AT/2015
-    row). This function computes the same VALUE in Python (used as the
-    cached result behind a live formula written in main() below, which
-    is what actually reproduces the "gdp!C65"-style reference as a
-    real cross-sheet Excel formula rather than a fixed number).
+    ALSO computes a "share" column: ai_investment divided by the latest
+    available quarterly GDP level in the same country and calendar year,
+    times 1000. Q4 is used when available, preserving the historical
+    reference-workbook formulas such as "=(C2/gdp!C65)*1000". In an
+    incomplete year (e.g. 2026), Q3, Q2 or Q1 is used instead, depending
+    on the actual GDP coverage of the specific country. No annual
+    average or GDP from another year is used. The same selection rule
+    supplies the live cross-sheet formula and its cached numeric result.
     gdp_df must have columns country, quarter (e.g. "2015Q1"),
     gdp_level -- exactly fetch_gdp_level()'s own return shape.
     """
-    if not os.path.exists(LOCAL_AI_INVESTMENT_FILE):
-        raise FileNotFoundError(
-            f"fetch_ai_investment: local file '{LOCAL_AI_INVESTMENT_FILE}' "
-            "not found next to this script. Export it from "
-            "https://cat.eto.tech/?countries=Belgium%2CFrance%2CGermany%2CItaly%2CNetherlands%2CAustria%2CSpain%2CIreland%2CFinland%2CPortugal"
-            "&dataset=Investment and save it under this filename."
-        )
-
-    df = pd.read_csv(LOCAL_AI_INVESTMENT_FILE, encoding="utf-8-sig")
+    df = _download_eto_investment_export()
 
     cols_upper = {str(c).strip().upper(): c for c in df.columns}
     country_col = cols_upper.get("COUNTRY")
@@ -1281,6 +1525,7 @@ def fetch_ai_investment(gdp_df):
         )
 
     df_inv = df[df[metric_col].astype(str).str.strip() == target_metric].copy()
+    df_inv[country_col] = df_inv[country_col].astype(str).str.strip()
 
     long = df_inv.melt(id_vars=[country_col], value_vars=year_cols,
                         var_name="year", value_name="ai_investment")
@@ -1307,6 +1552,17 @@ def fetch_ai_investment(gdp_df):
     )
     if long_filtered.empty:
         raise ValueError("fetch_ai_investment: zero valid rows remain after filtering.")
+    missing_valid = set(COUNTRIES) - set(long_filtered["country"])
+    if missing_valid:
+        raise ValueError(
+            f"fetch_ai_investment: no numeric investment counts for {sorted(missing_valid)} "
+            "in the live ETO export."
+        )
+    if long_filtered.duplicated(["country", "year"]).any():
+        raise ValueError("fetch_ai_investment: duplicate country/year rows in ETO export.")
+    if ((long_filtered["ai_investment"] < 0)
+            | (long_filtered["ai_investment"] % 1 != 0)).any():
+        raise ValueError("fetch_ai_investment: investment counts must be nonnegative integers.")
 
     by_year_total = long_filtered.groupby("year")["ai_investment"].sum()
     near_zero_years = by_year_total[by_year_total <= 300].index.tolist()
@@ -1320,46 +1576,32 @@ def fetch_ai_investment(gdp_df):
           f"countries, years {int(long_filtered['year'].min())}-"
           f"{int(long_filtered['year'].max())}.")
 
-    gdp = gdp_df.copy()
-    gdp["gdp_year"] = gdp["quarter"].astype(str).str[:4].astype(int)
-
-    # --- "share" column: ai_investment / that country-year's Q4
-    # (fourth-quarter) GDP level, x1000 -- matching the reference
-    # workbook's own D2/D3 cells exactly: "=(C2/gdp!C65)*1000" and
-    # "=(C3/gdp!C69)*1000" (a direct reference to ONE specific cell,
-    # NOT an AVERAGE() over all 4 quarters as an earlier version of
-    # this function used -- confirmed by checking the gdp sheet
-    # directly: C65 is AT/2015Q4, matching D2's own AT/2015 row, and
-    # C69 is AT/2016Q4, matching D3's own AT/2016 row -- i.e. this
-    # country-year's own Q4 level specifically, not an annual average).
-    gdp = gdp_df.copy()
-    gdp["gdp_year"] = gdp["quarter"].astype(str).str[:4].astype(int)
-    gdp_q4 = gdp[gdp["quarter"].astype(str).str.endswith("Q4")].copy()
-    gdp_q4_level = gdp_q4[["country", "gdp_year", "gdp_level"]].rename(
-        columns={"gdp_level": "q4_gdp_level"})
-
+    gdp_lookup = _ai_inv_gdp_lookup(gdp_df)
     long_filtered = long_filtered.merge(
-        gdp_q4_level, left_on=["country", "year"], right_on=["country", "gdp_year"],
-        how="left",
-    )
-    missing_gdp = long_filtered["q4_gdp_level"].isna().sum()
+        gdp_lookup, on=["country", "year"], how="left", validate="one_to_one")
+    missing_gdp = long_filtered["gdp_level"].isna().sum()
     if missing_gdp:
         print(f"  [!] fetch_ai_investment: {missing_gdp} country-year rows have no "
-              f"matching Q4 GDP data (share will be blank for these) -- check gdp_df's "
-              f"year coverage against ai_inv's own {int(long_filtered['year'].min())}-"
-              f"{int(long_filtered['year'].max())} range.")
+              "valid GDP observation within the same year; shares remain blank.")
+    fallback = long_filtered[long_filtered["gdp_quarter"].notna()
+                             & ~long_filtered["gdp_quarter"].astype(str).str.endswith("Q4")]
+    if not fallback.empty:
+        used = ", ".join(f"{row.country} {row.gdp_quarter}"
+                         for row in fallback.itertuples(index=False))
+        print(f"  [diagnostic] AI investment: latest available non-Q4 GDP used "
+              f"for {len(fallback)} country-years ({used}).")
     long_filtered["share"] = (long_filtered["ai_investment"]
-                               / long_filtered["q4_gdp_level"]) * 1000
+                               / long_filtered["gdp_level"]) * 1000
 
-    # STALENESS CHECK: same reasoning as fetch_ai_patents() above --
-    # this is a local, hand-exported file with no automatic-download
-    # path, so flag it if the export itself looks stale.
+    # Report the live source's coverage, not the age of a local file.
     latest_year = int(long_filtered["year"].max())
-    if datetime.date.today().year - latest_year > 2:
-        print(f"  [!] WARNING: the local file's most recent year ({latest_year}) is "
-              f"more than 2 years behind today ({datetime.date.today().year}) -- this "
-              f"local export from cat.eto.tech may be stale. Consider re-exporting a "
-              f"current version and replacing LOCAL_AI_INVESTMENT_FILE.")
+    current_year = datetime.date.today().year
+    if current_year - latest_year > 2:
+        print(f"  [!] WARNING: ETO's latest available year ({latest_year}) is "
+              f"more than 2 years behind the current year ({current_year}).")
+    if latest_year >= current_year:
+        print(f"  [!] ETO's latest year ({latest_year}) may be incomplete; "
+              "the published counts are retained as provided.")
 
     return long_filtered[["country", "year", "ai_investment", "share"]]
 
@@ -1368,53 +1610,200 @@ def fetch_ai_investment(gdp_df):
 # 5. National and semiconductor equity indices (Yahoo Finance)
 # ----------------------------------------------------------------------
 
-def fetch_national_indices_raw(countries=COUNTRIES):
+def _clean_index_levels(dates, values, label):
+    """Validate daily/quarter-end index levels, without filling source gaps."""
+    d = pd.DataFrame({"date": pd.to_datetime(dates, errors="coerce"),
+                      "close": pd.to_numeric(values, errors="coerce")})
+    d = d.dropna(subset=["date", "close"])
+    d = d[np.isfinite(d["close"]) & (d["close"] > 0)].copy()
+    # Use local trading dates; do not shift closes into a different day.
+    if getattr(d["date"].dt, "tz", None) is not None:
+        d["date"] = d["date"].dt.tz_localize(None)
+    d["date"] = d["date"].dt.normalize()
+    d = d[d["date"].between(pd.Timestamp(SAMPLE_START),
+                             pd.Timestamp(datetime.date.today()))]
+    d = d.sort_values("date").drop_duplicates("date", keep="last")
+    if d.empty:
+        raise ValueError(f"{label}: no valid positive index levels")
+    return d.set_index("date")["close"]
+
+
+def _fetch_countryeconomy_index(slug, ticker):
+    """Read the actual national index's public daily chart data.
+
+    CountryEconomy exposes the chart rows as Google Charts Date/Level
+    data (month numbers are zero-based). The entire available history
+    is in the page, not just the short recent prices table.
     """
-    Raw quarterly close price + log return for each country's national
-    headline equity index (see NATIONAL_INDEX_TICKERS). From
-    ai_model_WUI_pat_inv.py.
+    url = f"https://countryeconomy.com/stock-exchange/{slug}"
+    with urlopen(url, timeout=60) as response:
+        page = response.read().decode("utf-8", errors="replace")
+    matches = re.findall(
+        r"\{c:\[\{v:new Date\((\d{4}),(\d+),(\d+)\)\},"
+        r"\{v:([\d.]+)\},?\]\}", page)
+    if not matches:
+        raise ValueError(f"No historical Date/Level chart rows found at {url}")
+    dates = [datetime.date(int(y), int(m) + 1, int(d))
+             for y, m, d, _ in matches]
+    raw = _clean_index_levels(dates, [v for _, _, _, v in matches], ticker)
+    return raw
+
+
+def _fetch_fred_national_index(series_id):
+    """Daily official Nasdaq index levels via FRED's CSV endpoint."""
+    response = _requests_get_with_retry(
+        "https://fred.stlouisfed.org/graph/fredgraph.csv",
+        params={"id": series_id, "cosd": SAMPLE_START}, timeout=60)
+    data = pd.read_csv(io.StringIO(response.text))
+    date_col = next((c for c in data if str(c).lower() in
+                     {"date", "observation_date"}), None)
+    if date_col is None or series_id not in data:
+        raise ValueError(f"FRED did not return the expected {series_id} CSV")
+    return _clean_index_levels(data[date_col], data[series_id], series_id)
+
+
+def _fetch_official_sax_index():
+    """Fetch the Bratislava Stock Exchange's public CSV export in 5-year chunks.
+
+    The official source exposes a date-range CSV through the SAX Index
+    page's Export button. The response is semicolon-delimited, with
+    Time (dd.mm.yyyy) and Index value columns. A December 2026 probe
+    confirmed fresh official SAX closes, unlike the stale secondary
+    chart. Chunking keeps each request well below a 2,000-row limit.
+    """
+    base = COUNTRYECONOMY_INDICES["SK"][2]
+    first = pd.Timestamp(SAMPLE_START).date()
+    today = datetime.date.today()
+    frames = []
+    for year in range(first.year, today.year + 1, 5):
+        start = max(first, datetime.date(year, 1, 1))
+        end = min(today, datetime.date(year + 4, 12, 31))
+        query = urlencode({"choice": "S", "from": start.isoformat(),
+                           "to": end.isoformat(), "submit": "Export"})
+        try:
+            with urlopen(f"{base}?{query}", timeout=60) as response:
+                raw = response.read()
+            frame = pd.read_csv(io.BytesIO(raw), sep=";", encoding="utf-8-sig")
+            if not {"Time", "Index value"}.issubset(frame.columns):
+                raise ValueError("SAX export did not include Time and Index value")
+            dates = pd.to_datetime(frame["Time"], format="%d.%m.%Y", errors="coerce")
+            in_range = dates.between(pd.Timestamp(start), pd.Timestamp(end))
+            if frame.empty or not in_range.any():
+                raise ValueError("SAX export has no valid dates in the requested range")
+            frames.append(_clean_index_levels(dates[in_range],
+                                               frame.loc[in_range, "Index value"], "SAX"))
+        except (OSError, ValueError, pd.errors.ParserError) as exc:
+            print(f"  [!] SAX official export {start}--{end}: {exc}")
+    if not frames:
+        raise ValueError("Bratislava Stock Exchange returned no usable SAX data")
+    levels = pd.concat(frames).sort_index()
+    return levels[~levels.index.duplicated(keep="last")]
+
+
+def _national_index_source(country):
+    """Return one country's actual headline index, ticker and provenance."""
+    yahoo_ticker = NATIONAL_INDEX_TICKERS.get(country)
+    alternative = COUNTRYECONOMY_INDICES.get(country)
+    ticker = yahoo_ticker or alternative[1]
+    local_path = SCRIPT_DIR / f"index_{country}.csv"
+    if local_path.is_file():
+        data = pd.read_csv(local_path, encoding="utf-8-sig")
+        cols = {str(c).strip().lower(): c for c in data.columns}
+        if not {"date", "close"}.issubset(cols):
+            raise ValueError(f"{local_path.name} must contain Date and Close columns")
+        return _clean_index_levels(data[cols["date"]], data[cols["close"]],
+                                   ticker), ticker, str(local_path)
+
+    if yahoo_ticker:
+        try:
+            raw = _yf_close_series(yahoo_ticker)
+            levels = _clean_index_levels(raw.index, raw.to_numpy(), ticker)
+            # If Yahoo returns a stale history for a Baltic market, try
+            # the equivalent official FRED series instead of copying stale closes.
+            if country not in (set(FRED_NATIONAL_INDICES) | {"GR"}) or (
+                pd.Timestamp(datetime.date.today()) - levels.index.max()
+            ).days <= 35:
+                return levels, ticker, "Yahoo Finance"
+            print(f"  [!] {country}: Yahoo data appear stale; trying secondary source.")
+        except Exception as exc:
+            if country not in (set(FRED_NATIONAL_INDICES) | {"GR"}):
+                raise
+            print(f"  [!] {country}: Yahoo Finance failed ({exc}); trying secondary source.")
+        if country == "GR":
+            return (_fetch_countryeconomy_index(GREECE_INDEX_FALLBACK, ticker),
+                    ticker, "CountryEconomy (Athens General Index)")
+        fred_id = FRED_NATIONAL_INDICES[country]
+        return _fetch_fred_national_index(fred_id), ticker, f"FRED {fred_id}"
+
+    slug, ticker, official_url = alternative
+    if country == "SK":
+        try:
+            levels = _fetch_official_sax_index()
+            if (pd.Timestamp(datetime.date.today()) - levels.index.max()).days <= 35:
+                return levels, ticker, "Bratislava Stock Exchange (official SAX CSV)"
+            # Official history exists but the final chunk may have failed.
+            # Do not silently substitute the older secondary chart.
+            print("  [!] The official SAX series is stale; retaining the official "
+                  "observations, not substituting a potentially older history.")
+            return levels, ticker, "Bratislava Stock Exchange (official SAX CSV)"
+        except Exception as exc:
+            print(f"  [!] Official SAX download failed ({exc}); trying CountryEconomy.")
+    levels = _fetch_countryeconomy_index(slug, ticker)
+    return levels, ticker, f"CountryEconomy (official exchange: {official_url})"
+
+
+def fetch_national_indices_raw(countries=COUNTRIES):
+    """Last observed closing index level per quarter and consecutive-quarter
+    log return, from the national headline equity benchmark for each country.
+    Uses the existing Yahoo symbols, documented Nasdaq FRED fallbacks, and
+    actual index history for the smaller exchanges. Never substitutes ETFs
+    or fills missing price data with invented observations.
     """
     out = []
     for c in countries:
-        ticker = NATIONAL_INDEX_TICKERS.get(c)
-        if ticker is None:
-            print(f"  [!] WARNING: no ticker configured for {c} in "
-                  f"NATIONAL_INDEX_TICKERS -- skipping this country entirely.")
+        if c not in NATIONAL_INDEX_TICKERS and c not in COUNTRYECONOMY_INDICES:
+            print(f"  [!] WARNING: no national equity index configured for {c}.")
             continue
-        px = _yf_close_series(ticker)
-        if px.empty:
-            print(f"  [!] WARNING: yfinance returned ZERO rows for {c} "
-                  f"(ticker '{ticker}') -- skipping this country. This "
-                  f"usually means the ticker symbol is stale/wrong (e.g. "
-                  f"an index was renamed or moved exchange suffix) rather "
-                  f"than a genuine data gap -- verify the symbol still "
-                  f"resolves to live data on Yahoo Finance and update "
-                  f"NATIONAL_INDEX_TICKERS if not. Without a fix, this "
-                  f"country will be SILENTLY missing from the index_nat "
-                  f"sheet and from any spec that depends on it (e.g. the "
-                  f"Corr/hs_export exposure specs) -- this exact issue "
-                  f"previously went unnoticed until the modeling script's "
-                  f"own downstream warning caught it much later.")
+        try:
+            levels, ticker, source = _national_index_source(c)
+        except Exception as exc:
+            print(f"  [!] WARNING: no usable national index data for {c}: {exc}. "
+                  f"Provide the same index as index_{c}.csv (Date, Close) "
+                  "next to this script, then rerun.")
             continue
-        q = px.resample("QE").last()
+
+        latest = levels.index.max()
+        print(f"  [diagnostic] {c} {ticker}: {len(levels)} daily/quarter-end "
+              f"levels, {levels.index.min().date()} to {latest.date()}, source: {source}")
+        if (pd.Timestamp(datetime.date.today()) - latest).days > 35:
+            print(f"  [!] WARNING: {c} {ticker} appears stale (last: {latest.date()}). "
+                  f"For a fully refreshed series, supply index_{c}.csv "
+                  "with the same benchmark's updated full history.")
+
+        # Use the last close in each quarter; full-quarter gaps remain NaN,
+        # so a return cannot jump from one observed quarter over an absent one.
+        period = levels.index.to_period("Q")
+        q = levels.groupby(period).last()
+        q = q.reindex(pd.period_range(q.index.min(), q.index.max(), freq="Q"))
         ret = np.log(q / q.shift(1))
         df = pd.DataFrame({"close": q, "log_ret": ret})
-        df.index = df.index.to_period("Q")
-        df = df.reset_index().rename(columns={"index": "quarter"})
-        if "quarter" not in df.columns:
-            df = df.rename(columns={df.columns[0]: "quarter"})
+        df.index.name = "quarter"
+        df = df.reset_index()
         df["country"] = c
         df["ticker"] = ticker
         out.append(df)
+
+    if not out:
+        raise ValueError("No national index source returned any usable observations.")
     result = pd.concat(out, ignore_index=True)
     result = result[["country", "ticker", "quarter", "close", "log_ret"]].dropna(subset=["close"])
+    result = result.sort_values(["country", "quarter"]).reset_index(drop=True)
     print(f"  [diagnostic] National indices: {len(result)} rows across "
           f"{result['country'].nunique()} countries.")
     missing_countries = set(countries) - set(result["country"].unique())
     if missing_countries:
-        print(f"  [!] WARNING: {missing_countries} are MISSING from the final "
-              f"national-indices result -- see the per-country warnings above "
-              f"for why.")
+        print(f"  [!] WARNING: no index observations for {sorted(missing_countries)}. "
+              "See per-country messages above; no substitute series were used.")
     return result
 
 
@@ -1755,8 +2144,8 @@ CPA_EUR_EXPORT_DATASET = "DS-059366"
 def fetch_eur_export_data():
     """
     Export values (EUR) for CPA 2.2 product groups 26.1, 26.2, and 28.99,
-    plus the total export value, BOTH intra-EU and extra-EU, for the 10
-    target euro area countries, 2002 through the current year -- from Comext dataset
+    plus the total export value, BOTH intra-EU and extra-EU, for all 20
+    configured euro area countries, 2002 through the current year -- from Comext dataset
     DS-059366 ("International trade of EU and non-EU countries since
     2002 by CPA 2.2"), per explicit instruction.
 
@@ -1794,8 +2183,8 @@ def fetch_eur_export_data():
     the historical period here is consistent with how the dataset is meant to be
     used, not a mismatch with when CPA 2.2 itself was adopted.
 
-    Batches by ONE (year, partner, country, product) combination per
-    request -- confirmed across several live runs that this dataset
+    Historically batched by ONE (year, partner, country, product)
+    combination per request -- confirmed across several live runs that this dataset
     rejects "+"-joined multi-value requests for at least the reporter
     dimension (and, per testing, apparently product too) with silent
     zero-match responses rather than a clear "not supported" error, and
@@ -1803,8 +2192,10 @@ def fetch_eur_export_data():
     also trigger HTTP 413 (request too large). This means substantially
     more, smaller HTTP requests than earlier versions of this function
     (roughly years x 2 partners x 10 countries x 4 products), which is
-    slower but is the only approach confirmed not to silently return
-    nothing.
+    slower. For the expanded panel, repeated query parameters and
+    multi-year ranges were tested and returned the expected dimensions:
+    one annual-range batch per country is now attempted first, falling
+    back to individual queries where dimension coverage is incomplete.
     """
     # NOTE: this dataset's own title says "since 2002" -- confirmed in a
     # live run that requesting years before that (2000, 2001) matches
@@ -1879,32 +2270,55 @@ def fetch_eur_export_data():
         )
     partner_codes = {intra_partner_code: "intra", "EXT_EU27_2020": "extra"}
 
-    # Batch reporter and/or product into single "+"-joined requests where
-    # the discovery step confirmed that actually works in this dataset --
-    # cutting the request count by up to (countries x products) = 40x
-    # relative to always requesting one value at a time, while still
-    # falling back safely to per-value requests wherever joining was NOT
-    # confirmed to work.
-    if reporter_can_join:
-        reporter_batches = ["+".join(COUNTRIES)]
-    else:
-        reporter_batches = list(COUNTRIES)
-    if product_can_join:
-        product_batches = {"ALL": "+".join(code_map.values())}
-    else:
-        product_batches = {label: code for label, code in code_map.items()}
-
-    total_requests = len(range(start_year, end_year + 1)) * len(partner_codes) * \
-        len(reporter_batches) * len(product_batches)
-    print(f"  [diagnostic] Fetching DS-059366: {total_requests} request(s) "
-          f"planned ({end_year - start_year + 1} years x {len(partner_codes)} "
-          f"partners x {len(reporter_batches)} reporter batch(es) x "
-          f"{len(product_batches)} product batch(es)).")
-
+    # Repeated query parameters (product=261&product=262, NOT
+    # product=261+262) plus a since/until year range were validated on
+    # DS-059366. Fetch one small batch per country, preserving exactly
+    # the discovered products, partner definitions and annual values.
+    # Fall back to the original single-combination requests if the
+    # batch response is incomplete at the dimension level.
     all_rows = []
     failed_requests = []
+    fallback_reporters = []
+    for country in COUNTRIES:
+        params = {
+            "format": "JSON", "freq": "A", "reporter": country,
+            "partner": list(partner_codes),
+            "product": list(code_map.values()),
+            "flow": "2", "indicators": "VALUE_EUR",
+            "sinceTimePeriod": str(start_year),
+            "untilTimePeriod": str(end_year),
+        }
+        try:
+            part = eurostat_json_to_df(
+                CPA_EUR_EXPORT_DATASET, params, base_url=COMEXT_BASE)
+            expected_pairs = set(itertools.product(partner_codes, code_map.values()))
+            found_pairs = set(part[["partner", "product"]].itertuples(
+                index=False, name=None))
+            if (set(part["reporter"]) != {country}
+                    or not expected_pairs.issubset(found_pairs)):
+                raise ValueError("batched query did not return every requested "
+                                 "partner/product combination")
+            part["year"] = pd.to_numeric(part["time"], errors="raise").astype(int)
+            if not part["year"].between(start_year, end_year).all():
+                raise ValueError("batched query returned data outside the requested years")
+            all_rows.append(part)
+            print(f"  [diagnostic] {country}: {len(part)} CPA observations "
+                  "(batched annual request).")
+        except (ValueError, KeyError, requests.exceptions.RequestException) as exc:
+            print(f"  [!] CPA batch for {country} failed ({exc}); "
+                  "using the original individual-year requests.")
+            fallback_reporters.append(country)
+        time.sleep(0.05)
+
+    reporter_batches = fallback_reporters
+    product_batches = dict(code_map)
+    total_requests = len(range(start_year, end_year + 1)) * len(partner_codes) * \
+        len(reporter_batches) * len(product_batches)
+    if fallback_reporters:
+        print(f"  [diagnostic] DS-059366 fallback: {total_requests} request(s) "
+              f"for {fallback_reporters}.")
     request_num = 0
-    for year in range(start_year, end_year + 1):
+    for year in (range(start_year, end_year + 1) if reporter_batches else []):
         for partner_code in partner_codes:
             for reporter_batch in reporter_batches:
                 for target_label, product_code in product_batches.items():
@@ -1937,7 +2351,7 @@ def fetch_eur_export_data():
                               f"{year}/{partner_code}/{reporter_batch}/{target_label} failed: {e}")
                         failed_requests.append((year, partner_code, reporter_batch, target_label))
                         continue
-                    except requests.exceptions.HTTPError as e:
+                    except requests.exceptions.RequestException as e:
                         print(f"  [!] WARNING: DS-059366 request for "
                               f"{year}/{partner_code}/{reporter_batch}/{target_label} failed: {e}")
                         failed_requests.append((year, partner_code, reporter_batch, target_label))
@@ -2198,7 +2612,7 @@ def fetch_productivity_growth():
         "format": "JSON",
         "na_item": "RLPR_HW",
         "unit": "I15",
-        "geo": COUNTRIES,
+        "geo": EUROSTAT_GEOS,
         "sinceTimePeriod": "2000",
     }
     df = eurostat_json_to_df("nama_10_lp_ulc", params)
@@ -2237,7 +2651,7 @@ def fetch_gdp_per_capita():
         "format": "JSON",
         "na_item": "B1GQ",
         "unit": "CLV10_EUR_HAB",
-        "geo": COUNTRIES,
+        "geo": EUROSTAT_GEOS,
         "sinceTimePeriod": "2000",
     }
     df = eurostat_json_to_df("nama_10_pc", params)
@@ -2278,7 +2692,7 @@ def fetch_hicp_index():
         "format": "JSON",
         "unit": "I15",
         "coicop": "CP00",
-        "geo": COUNTRIES,
+        "geo": EUROSTAT_GEOS,
         "sinceTimePeriod": "2000-01",
     }
     df = eurostat_json_to_df("prc_hicp_midx", params)
@@ -2501,9 +2915,11 @@ def fetch_government_support_share():
 
     state_aid = raw[[country_col, year_col, aid_col]].copy()
     state_aid.columns = ["country_name", "year", "state_aid_m_eur"]
-    name_to_iso2 = {name: code for code, name in COUNTRY_NAME_MAP.items()}
+    name_to_iso2 = {name.casefold(): code for code, name in COUNTRY_NAME_MAP.items()}
+    name_to_iso2.update({"slovak republic": "SK", "hellas": "GR"})
     state_aid["country"] = (
-        state_aid["country_name"].astype(str).str.strip().map(name_to_iso2))
+        state_aid["country_name"].astype(str).str.strip().str.casefold()
+        .map(name_to_iso2))
     state_aid["year"] = pd.to_numeric(state_aid["year"], errors="coerce")
     state_aid["state_aid_m_eur"] = pd.to_numeric(
         state_aid["state_aid_m_eur"].astype(str)
@@ -2524,17 +2940,21 @@ def fetch_government_support_share():
             f"the configured countries from {STATE_AID_START_YEAR} onward.")
 
     # A new Scoreboard vintage can briefly expose an incomplete newest year.
-    # Extend the output only through the newest year containing every country,
-    # preserving the balanced panel expected by the modelling scripts.
+    # Extend the output only through the newest year containing every country.
+    # Earlier years may genuinely lack data for countries that joined the EU
+    # later; report gaps instead of aborting or inventing observations.
     countries_per_year = state_aid.groupby("year")["country"].nunique()
     complete_years = countries_per_year[
         countries_per_year == len(COUNTRIES)].index.tolist()
-    if not complete_years:
-        raise ValueError(
-            "The live State Aid export has no year containing all configured "
-            f"countries: {COUNTRIES}.")
-    latest_complete_year = int(max(complete_years))
     latest_source_year = int(state_aid["year"].max())
+    if not complete_years:
+        print("  [!] The live State Aid export has no year containing all "
+              "20 countries. Retaining available observations through the "
+              f"latest source year ({latest_source_year}); missing data "
+              "will be reported, not invented.")
+        latest_complete_year = latest_source_year
+    else:
+        latest_complete_year = int(max(complete_years))
     if latest_source_year > latest_complete_year:
         missing_latest = sorted(
             set(COUNTRIES) - set(state_aid.loc[
@@ -2548,7 +2968,7 @@ def fetch_government_support_share():
 
     gdp_raw = eurostat_json_to_df("nama_10_gdp", {
         "freq": "A", "unit": "CP_MEUR", "na_item": "B1GQ",
-        "geo": COUNTRIES,
+        "geo": EUROSTAT_GEOS,
         "sinceTimePeriod": str(STATE_AID_START_YEAR),
         "untilTimePeriod": str(latest_complete_year),
     })
@@ -2574,13 +2994,16 @@ def fetch_government_support_share():
         index=False, name=None))
     missing = sorted(expected - actual)
     unexpected = sorted(actual - expected)
-    if missing or unexpected:
-        raise ValueError(
-            "State Aid output does not have the required balanced "
-            f"{STATE_AID_START_YEAR}-{latest_complete_year} panel. "
-            f"Missing={missing[:15]}; unexpected={unexpected[:15]}")
-    if output["gdp_m_eur"].isna().any() or output["support_share"].isna().any():
-        raise ValueError("Nominal GDP is missing for at least one State Aid row.")
+    if unexpected:
+        raise ValueError(f"Unexpected State Aid country/year rows: {unexpected[:15]}")
+    if missing:
+        print(f"  [!] State Aid: {len(missing)} historical country-year pairs "
+              f"are absent (examples: {missing[:15]}). Newer EU Member States "
+              "may have shorter histories. These observations are not imputed.")
+    missing_gdp = output["gdp_m_eur"].isna().sum()
+    if missing_gdp:
+        print(f"  [!] State Aid: nominal GDP is missing for {missing_gdp} "
+              "observations; corresponding support shares will remain blank.")
 
     print(f"  [diagnostic] Government support: {len(output)} observations, "
           f"{output['country'].nunique()} countries, "
@@ -2588,11 +3011,277 @@ def fetch_government_support_share():
     return output
 
 
+# ----------------------------------------------------------------------
+# Extended government support -- annual Eurostat ESA 2010 aggregates
+# ----------------------------------------------------------------------
+
+def _fetch_support_ext_eurostat(dataset, params):
+    """Retry transient HTTP failures for the two extended-support sources."""
+    for attempt in range(1, 4):
+        try:
+            return eurostat_json_to_df(dataset, params)
+        except (requests.ConnectionError, requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.HTTPError) as exc:
+            status = (exc.response.status_code
+                      if isinstance(exc, requests.HTTPError)
+                      and exc.response is not None else None)
+            if attempt == 3 or (status is not None
+                                 and status not in {429, 500, 502, 503, 504}):
+                raise
+            wait = 2 ** (attempt - 1)
+            print(f"  [!] Extended support: {dataset} download failed "
+                  f"({exc}); retrying in {wait}s...")
+            time.sleep(wait)
+
+
+def fetch_government_support_ext():
+    """Return D3PAY + D92PAY + D99PAY in million EUR and its share of GDP.
+
+    Source: Eurostat gov_10a_main, annual general government (S13),
+    current-price million euro (MIO_EUR). D9PAY (capital transfers
+    payable) is the published aggregate of D92PAY (investment grants)
+    and D99PAY (other capital transfers) in general-government
+    expenditure. Use that equivalent aggregate when detail is missing;
+    otherwise sum the three individually reported components.
+
+    https://ec.europa.eu/eurostat/databrowser/view/gov_10a_main/default/table
+    ESA government-expenditure definition:
+    https://ec.europa.eu/eurostat/esa2010/chapter/view/20/
+
+    The sheet has the same five-column layout as support: country,
+    year, extended support in column C, GDP in column D, and support
+    share in column E (fraction, not multiplied by 100). This is a
+    measure of broad subsidies and capital transfers, not exclusively
+    crisis-related spending.
+    """
+    items = ["D3PAY", "D92PAY", "D99PAY", "D9PAY"]
+    start_year = STATE_AID_START_YEAR  # same start as the support sheet
+    end_year = datetime.date.today().year
+    raw = _fetch_support_ext_eurostat("gov_10a_main", {
+        "freq": "A", "unit": "MIO_EUR", "sector": "S13",
+        "na_item": items, "geo": EUROSTAT_GEOS,
+        "sinceTimePeriod": str(start_year),
+        "untilTimePeriod": str(end_year),
+    }).rename(columns={"geo": "country", "time": "year"})
+    raw["country"] = raw["country"].replace(EUROSTAT_TO_ISO2)
+    raw["year"] = pd.to_numeric(raw["year"], errors="coerce")
+    raw["value"] = pd.to_numeric(raw["value"], errors="coerce")
+    raw = raw[raw["country"].isin(COUNTRIES)
+              & raw["year"].between(start_year, end_year)
+              & raw["na_item"].isin(items)].dropna(subset=["value"])
+    if raw.empty:
+        raise ValueError("Eurostat returned no extended support observations.")
+    raw["year"] = raw["year"].astype(int)
+    # pivot (not pivot_table with sum) deliberately rejects duplicate
+    # source observations instead of double-counting them.
+    wide = raw.pivot(index=["country", "year"], columns="na_item",
+                     values="value").reindex(columns=items)
+    individual_capital = wide[["D92PAY", "D99PAY"]].sum(axis=1, min_count=2)
+    # A missing separate D99PAY cell is NOT necessarily zero. Eurostat's
+    # D9PAY is an equivalent total, available e.g. for Austria in 2025.
+    # Use it only as a substitute for the two capital-transfer components;
+    # never add it to D92PAY or D99PAY (which would double-count them).
+    aggregate_used = (individual_capital.isna() & wide["D9PAY"].notna()
+                      & wide["D3PAY"].notna())
+    # Verify the accounting identity wherever all details are available.
+    # The source reports in million EUR to one decimal place, so allow
+    # rounding discrepancies up to 0.1 million EUR.
+    inconsistent = (individual_capital - wide["D9PAY"]).abs().gt(0.100001)
+    if inconsistent.any():
+        print(f"  [!] Extended support: {int(inconsistent.sum())} observations "
+              "have a published D9PAY that differs from D92PAY + D99PAY "
+              "beyond rounding; the individual components take priority.")
+    capital = individual_capital.combine_first(wide["D9PAY"])
+    total = wide["D3PAY"] + capital  # NaN if either required value missing
+    total.name = "support_ext_m_eur"
+    latest_year = int(raw["year"].max())
+    # Keep a complete country-year grid even if the latest release is
+    # partial. Do not silently drop published newest-year observations,
+    # or fill a missing total with zero. No future-year placeholder rows.
+    expected = pd.MultiIndex.from_product(
+        [COUNTRIES, range(start_year, latest_year + 1)],
+        names=["country", "year"])
+    output = total.reindex(expected).reset_index()
+
+    gdp_raw = _fetch_support_ext_eurostat("nama_10_gdp", {
+        "freq": "A", "unit": "CP_MEUR", "na_item": "B1GQ",
+        "geo": EUROSTAT_GEOS,
+        "sinceTimePeriod": str(start_year),
+        "untilTimePeriod": str(latest_year),
+    }).rename(columns={"geo": "country", "time": "year"})
+    gdp_raw["country"] = gdp_raw["country"].replace(EUROSTAT_TO_ISO2)
+    gdp_raw["year"] = pd.to_numeric(gdp_raw["year"], errors="coerce")
+    gdp_raw["gdp_m_eur"] = pd.to_numeric(gdp_raw["value"], errors="coerce")
+    gdp = gdp_raw[gdp_raw["country"].isin(COUNTRIES)
+                  & gdp_raw["year"].between(start_year, latest_year)][
+                      ["country", "year", "gdp_m_eur"]].copy()
+    gdp["year"] = gdp["year"].astype(int)
+    output = output.merge(gdp, on=["country", "year"], how="left",
+                          validate="one_to_one")
+    output["support_share"] = (output["support_ext_m_eur"] /
+                               output["gdp_m_eur"].where(output["gdp_m_eur"] > 0))
+    output = output[["country", "year", "support_ext_m_eur", "gdp_m_eur",
+                     "support_share"]].sort_values(
+                         ["country", "year"]).reset_index(drop=True)
+    complete = output["support_ext_m_eur"].notna()
+    if not complete.any():
+        raise ValueError("Eurostat returned no complete extended support totals.")
+    print(f"  [diagnostic] Extended support: {int(complete.sum())}/{len(output)} "
+          f"country-year totals; {start_year}-{latest_year}. "
+          f"D9PAY used as equivalent capital-transfer total in "
+          f"{int(aggregate_used.sum())} observations.")
+    if (~complete).any():
+        print(f"  [!] Extended support: {int((~complete).sum())} incomplete totals "
+              "are left blank, not set to zero.")
+    latest_complete = output.loc[complete & (output["year"] == latest_year),
+                                 "country"].nunique()
+    print(f"  [coverage] Extended support {latest_year}: "
+          f"{latest_complete}/{len(COUNTRIES)} complete country totals.")
+    if latest_year < end_year:
+        print(f"  [!] Extended support: no annual observations yet for "
+              f"{end_year}; latest published year is {latest_year}.")
+    missing_share = complete & output["support_share"].isna()
+    if missing_share.any():
+        print(f"  [!] Extended support: GDP unavailable or nonpositive for "
+              f"{int(missing_share.sum())} totals; shares left blank.")
+    return output
+
+
+def prepare_sheets_for_excel(sheets):
+    """Sort every country sheet by ISO2 and period, with formula-safe indices."""
+    # Convert any Period-typed "quarter" columns to plain strings
+    # (e.g. "2000Q1") for Excel -- matches the existing ai_data.xlsx
+    # convention exactly; Excel/openpyxl cannot write pandas Period
+    # objects directly.
+    for name, df in sheets.items():
+        if "country" in df.columns:
+            df["country"] = df["country"].replace(EUROSTAT_TO_ISO2)
+            unexpected = set(df["country"].dropna().unique()) - set(COUNTRIES)
+            if unexpected:
+                raise ValueError(f"{name}: unexpected country codes: {sorted(unexpected)}")
+            period_col = next((c for c in ("year", "quarter", "month")
+                               if c in df.columns), None)
+            keys = ["country"] + ([period_col] if period_col else [])
+            df = df.sort_values(keys, kind="stable").reset_index(drop=True)
+            if df.duplicated(keys).any():
+                raise ValueError(f"{name}: duplicate country/period keys in output")
+            missing = set(COUNTRIES) - set(df["country"].unique())
+            if missing:
+                print(f"  [!] {name}: no source observations for {sorted(missing)}.")
+            print(f"  [coverage] {name}: {df['country'].nunique()}/{len(COUNTRIES)} "
+                  "country codes present.")
+        else:
+            df = df.reset_index(drop=True)
+        if "quarter" in df.columns:
+            df["quarter"] = df["quarter"].astype(str)
+        sheets[name] = df
+
+    return sheets
+
+
+def _annual_gdp_share_lookup(gdp_df):
+    """Match complete country-years to live references in the final GDP sheet.
+
+    GDP column C contains quarterly real GDP in million EUR. Its annual
+    level is the sum of all four quarters; a missing/invalid quarter
+    must not turn a partial sum into an annual GDP denominator.
+    """
+    gdp = gdp_df[["country", "quarter", "gdp_level"]].copy().reset_index(drop=True)
+    gdp["excel_row"] = gdp.index + 2
+    gdp["period"] = pd.PeriodIndex(gdp["quarter"], freq="Q")
+    gdp["year"] = gdp["period"].dt.year
+    gdp["quarter_number"] = gdp["period"].dt.quarter
+    gdp["gdp_level"] = pd.to_numeric(gdp["gdp_level"], errors="coerce")
+    if gdp.duplicated(["country", "period"]).any():
+        raise ValueError("GDP shares: duplicate country-quarter observations.")
+
+    lookup = {}
+    for (country, year), group in gdp.groupby(["country", "year"]):
+        group = group.sort_values("period")
+        if (len(group) != 4
+                or set(group["quarter_number"]) != {1, 2, 3, 4}
+                or not np.isfinite(group["gdp_level"]).all()
+                or not (group["gdp_level"] > 0).all()):
+            continue
+
+        rows = group["excel_row"].astype(int).tolist()
+        # The final output is sorted by country and quarter; use a
+        # contiguous range when possible, and explicit cells otherwise.
+        if rows == list(range(rows[0], rows[0] + 4)):
+            ref = f"SUM(gdp!C{rows[0]}:C{rows[-1]})"
+        else:
+            ref = "SUM(" + ",".join(f"gdp!C{r}" for r in rows) + ")"
+        lookup[(country, int(year))] = (ref, float(group["gdp_level"].sum()))
+    return lookup
+
+
+def _write_annual_gdp_share_formulas(worksheet, df, sheet_name, gdp_lookup):
+    """Write the additional live GDP-share column and its numeric caches."""
+    if sheet_name == "ict_inv":
+        name = "ict_share_gdp"
+        expected = ["N1132G", "N1173G", "N112G_secJ", "N117G_secJ", "N1173G_secJ"]
+        if list(df.columns[2:7]) != expected or list(df.columns[9:]) != [name]:
+            raise ValueError("ict_inv: unexpected columns for GDP-share formula.")
+        col = 9  # J (zero-based column index)
+        euro_multiplier = 1.0  # ICT investment and GDP are both in million EUR.
+    elif sheet_name == "hs_export":
+        name = "share_gdp"
+        expected = [f"HS_{code}" for code in HS_CODES]
+        if list(df.columns[2:10]) != expected or list(df.columns[12:]) != [name]:
+            raise ValueError("hs_export: unexpected columns for GDP-share formula.")
+        col = 12  # M (zero-based column index)
+        euro_multiplier = 1_000_000.0  # Comext exports are in EUR, GDP in million EUR.
+    else:
+        raise ValueError(f"Unknown GDP-share sheet: {sheet_name}")
+
+    worksheet.write_comment(0, col, (
+        "Denominator: sum of quarterly real GDP (Q1-Q4) for the same "
+        "country and year, referenced live from the gdp sheet. "
+        "Source: Eurostat namq_10_gdp, CLV10_MEUR, SCA. "
+        "Incomplete GDP years remain blank. Numerator is at current prices; "
+        "this is a ratio to real GDP, not nominal GDP."
+    ), {"author": "Source and definition", "width": 370, "height": 125})
+
+    cached_values = []
+    missing_gdp = 0
+    for i, row in enumerate(df.itertuples(index=False)):
+        key = (row.country, int(row.year))
+        if key not in gdp_lookup:
+            cached_values.append(np.nan)
+            missing_gdp += 1
+            continue
+        gdp_ref, annual_gdp = gdp_lookup[key]
+        excel_row = i + 2
+        # Excel arithmetic and SUM treat blank input cells as zero.
+        terms = [0.0 if pd.isna(getattr(row, c)) else float(getattr(row, c))
+                 for c in expected]
+        if sheet_name == "ict_inv":
+            numerator = sum(terms[:4]) - terms[4]
+            formula = (f"=(C{excel_row}+D{excel_row}+E{excel_row}"
+                       f"+F{excel_row}-G{excel_row})/{gdp_ref}")
+        else:
+            numerator = sum(terms)
+            formula = f"=SUM(C{excel_row}:J{excel_row})/({gdp_ref}*1000000)"
+        cached_value = numerator / (annual_gdp * euro_multiplier)
+        if not np.isfinite(cached_value):
+            cached_values.append(np.nan)
+            continue
+        worksheet.write_formula(i + 1, col, formula, value=cached_value)
+        cached_values.append(cached_value)
+
+    # Keep the in-memory sheet summary consistent with the final workbook.
+    df[name] = cached_values
+    if missing_gdp:
+        print(f"  [!] {sheet_name}: {missing_gdp} {name} rows left blank "
+              "because complete annual GDP is unavailable.")
+
+
 if __name__ == "__main__":
     print("=" * 70)
     print("DATA COLLECTION -- fetching every raw series this project uses")
     print("=" * 70)
-
+    print(f"Configured countries ({len(COUNTRIES)}): {', '.join(COUNTRIES)}")
     sheets = {}
 
     print("\n[1/22] GDP level (Eurostat)...")
@@ -2601,81 +3290,77 @@ if __name__ == "__main__":
     print("\n[2/22] ICT investment share (Eurostat)...")
     sheets["ict_inv"] = fetch_ict_investment_share()
 
-    print("\n[3/22] AI patent applications (ETO/CSET, local file)...")
-    sheets["ai_patent"] = fetch_ai_patents()
-
-    print("\n[4/22] AI incoming investment counts (ETO/CSET, local file)...")
+    print("\n[3/22] AI incoming investment counts (ETO/CSET, automatic live export)...")
     sheets["ai_inv"] = fetch_ai_investment(sheets["gdp"])
 
-    print("\n[5/22] National equity indices (Yahoo Finance)...")
+    print("\n[4/22] National equity indices (Yahoo Finance / FRED / public exchange-index histories)...")
     sheets["index_nat"] = fetch_national_indices_raw()
 
-    print("\n[6/22] Semiconductor index ^SOX (Yahoo Finance)...")
+    print("\n[5/22] Semiconductor index ^SOX (Yahoo Finance)...")
     sheets["index_sox"] = fetch_semiconductor_raw()
 
-    print("\n[7/22] MSCI World index (Yahoo Finance)...")
+    print("\n[6/22] MSCI World index (Yahoo Finance)...")
     sheets["index_msci"] = fetch_msci_world_raw()
 
-    print("\n[8/22] STOXX Europe 600 index (Yahoo Finance)...")
+    print("\n[7/22] STOXX Europe 600 index (Yahoo Finance)...")
     sheets["index_stoxx600"] = fetch_stoxx600_raw()
 
-    print("\n[9/22] AI/ICT-related HS2022 export data (Comext DS-059341)...")
+    print("\n[8/22] AI/ICT-related HS2022 export data (Comext DS-059341)...")
     sheets["hs_export"] = fetch_hs_export_data()
 
-    print("\n[10/22] CPA 2.2 EU export data, intra-/extra-EU (Comext DS-059366)...")
+    print("\n[9/22] CPA 2.2 EU export data, intra-/extra-EU (Comext DS-059366)...")
     sheets["eur_export"] = fetch_eur_export_data()
 
-    print("\n[11/22] World Uncertainty Index (WUI)...")
+    print("\n[10/22] World Uncertainty Index (WUI)...")
     sheets["wui"] = fetch_wui_global()
 
-    print("\n[12/22] Geopolitical Risk Index (GPR)...")
+    print("\n[11/22] Geopolitical Risk Index (GPR)...")
     sheets["gpr"] = fetch_gpr_global()
 
-    print("\n[13/22] Economic Policy Uncertainty Index (EPU)...")
+    print("\n[12/22] Economic Policy Uncertainty Index (EPU)...")
     sheets["epu"] = fetch_epu_global()
 
-    print("\n[14/22] Trade Policy Uncertainty Index (TPU)...")
+    print("\n[13/22] Trade Policy Uncertainty Index (TPU)...")
     sheets["tpu"] = fetch_tpu_global()
 
-    print("\n[15/22] Global Supply Chain Pressure Index (GSCPI)...")
+    print("\n[14/22] Global Supply Chain Pressure Index (GSCPI)...")
     sheets["gscpi"] = fetch_gscpi_global()
 
-    print("\n[16/22] Global commodity price index, incl. oil and gas (FRED)...")
+    print("\n[15/22] Global commodity price index, incl. oil and gas (FRED)...")
     sheets["com"] = fetch_commodity_price_index()
 
-    print("\n[17/22] Trade openness (World Bank)...")
+    print("\n[16/22] Trade openness (World Bank)...")
     sheets["trade_openness"] = fetch_trade_openness()
 
-    print("\n[18/22] Population growth (World Bank)...")
+    print("\n[17/22] Population growth (World Bank)...")
     sheets["population_growth"] = fetch_population_growth()
 
-    print("\n[19/22] Labor productivity growth: real productivity per hour worked, YoY (Eurostat)...")
+    print("\n[18/22] Labor productivity growth: real productivity per hour worked, YoY (Eurostat)...")
     sheets["productivity_growth"] = fetch_productivity_growth()
 
-    print("\n[20/22] GDP per capita (Eurostat)...")
+    print("\n[19/22] GDP per capita (Eurostat)...")
     sheets["gdp_per_capita"] = fetch_gdp_per_capita()
 
-    print("\n[21/22] HICP index level, 2015=100 (Eurostat)...")
+    print("\n[20/22] HICP index level, 2015=100 (Eurostat)...")
     sheets["infl"] = fetch_hicp_index()
 
-    print("\n[22/22] EU State Aid Scoreboard support share...")
+    print("\n[21/22] EU State Aid Scoreboard support share...")
     sheets["support"] = fetch_government_support_share()
 
-    # Convert any Period-typed "quarter" columns to plain strings
-    # (e.g. "2000Q1") for Excel -- matches the existing ai_data.xlsx
-    # convention exactly; Excel/openpyxl cannot write pandas Period
-    # objects directly.
-    for name, df in sheets.items():
-        if "quarter" in df.columns:
-            df["quarter"] = df["quarter"].astype(str)
+    print("\n[22/22] Extended government support (Eurostat D3PAY + D92PAY + D99PAY)...")
+    sheets["support ext"] = fetch_government_support_ext()
+
+    sheets = prepare_sheets_for_excel(sheets)
+    annual_gdp_lookup = _annual_gdp_share_lookup(sheets["gdp"])
 
     print(f"\n{'=' * 70}")
     print(f"Writing {len(sheets)} sheets to {OUTPUT_FILE}...")
     print(f"{'=' * 70}")
 
     # ------------------------------------------------------------------
-    # FORMULA PRESERVATION: ict_inv column F (ict_share) and hs_export
-    # column L (share) are written as GENUINE, LIVE EXCEL FORMULAS
+    # FORMULA PRESERVATION: ict_inv columns I (ict_share) and J
+    # (ict_share_gdp), and hs_export columns L (share) and M (share_gdp)
+    # are written as GENUINE, LIVE EXCEL FORMULAS
     # (visible/editable in Excel's formula bar), matching exactly what
     # the attached reference ai_data.xlsx has in those two columns --
     # not pre-computed static values, per the explicit request.
@@ -2708,8 +3393,15 @@ if __name__ == "__main__":
     # current cell and fetch_hs_export_data()'s own calculation.
     # ------------------------------------------------------------------
 
-    with pd.ExcelWriter(OUTPUT_FILE, engine="xlsxwriter") as writer:
+    temporary_output = OUTPUT_FILE.with_name(f".{OUTPUT_FILE.stem}.tmp.xlsx")
+    with pd.ExcelWriter(temporary_output, engine="xlsxwriter") as writer:
         for sheet_name, df in sheets.items():
+            # Add the headers before to_excel so the new columns receive
+            # the same Excel header formatting as the existing columns.
+            if sheet_name == "ict_inv":
+                df["ict_share_gdp"] = np.nan
+            elif sheet_name == "hs_export":
+                df["share_gdp"] = np.nan
             df.to_excel(writer, sheet_name=sheet_name, index=False)
             worksheet = writer.sheets[sheet_name]
 
@@ -2747,6 +3439,8 @@ if __name__ == "__main__":
                     ict_share_val = row["ict_share"]
                     cached_ict_share = 0.0 if pd.isna(ict_share_val) else ict_share_val
                     worksheet.write_formula(i + 1, col_f, formula, value=cached_ict_share)
+                _write_annual_gdp_share_formulas(
+                    worksheet, df, sheet_name, annual_gdp_lookup)
 
             elif sheet_name == "hs_export":
                 # columns: A=country B=year C..J=8 HS codes K=total_export L=share
@@ -2793,6 +3487,8 @@ if __name__ == "__main__":
                     else:
                         cached_value = hs_sum / total_val
                     worksheet.write_formula(i + 1, col_l, formula, value=cached_value)
+                _write_annual_gdp_share_formulas(
+                    worksheet, df, sheet_name, annual_gdp_lookup)
 
             elif sheet_name == "eur_export":
                 # columns: A=country B=year C..H=6 CPA intra/extra value
@@ -2833,45 +3529,50 @@ if __name__ == "__main__":
                     cached_value = 0.0 if denom == 0 else cpa_sum / denom
                     worksheet.write_formula(i + 1, col_k, formula, value=cached_value)
 
-            elif sheet_name == "ai_inv":
-                # columns: A=country B=year C=ai_investment D=share
-                # Formula matches the reference workbook's own D2/D3
-                # cells exactly: "=(C2/gdp!C65)*1000" and
-                # "=(C3/gdp!C69)*1000" -- a DIRECT reference to that
-                # country-year's own Q4 cell in the "gdp" sheet (NOT an
-                # AVERAGE() over all 4 quarters, which an earlier
-                # version of this script used). The Q4 row is located
-                # dynamically (not hardcoded) via the in-memory gdp
-                # DataFrame (sheets["gdp"]) that fed that sheet -- since
-                # both were written in the SAME row order, a DataFrame
-                # row position + 2 (1-based, +1 for the header row) is
-                # exactly that quarter's Excel row.
-                col_d = list(df.columns).index("share")
-                gdp_df = sheets["gdp"]
-                gdp_quarter_str = gdp_df["quarter"].astype(str)
+            elif sheet_name == "support ext":
+                # Add a normal Excel note (legacy comment), not a new data
+                # row or a change to the A1 country header.
+                worksheet.write_comment("A1", (
+                    "Definition: Extended government support expenditure = "
+                    "D3PAY (subsidies) + D92PAY (investment grants) + "
+                    "D99PAY (other capital transfers). Annual general "
+                    "government (ESA 2010 sector S13), at current prices, "
+                    "in million euros. Where the capital-transfer detail "
+                    "is missing, D9PAY (capital transfers, equal to D92PAY "
+                    "+ D99PAY) is used instead, without double-counting.\n\n"
+                    "Source: Eurostat, Government revenue, expenditure and "
+                    "main aggregates (gov_10a_main), annual, MIO_EUR, S13.\n"
+                    "https://ec.europa.eu/eurostat/databrowser/view/"
+                    "gov_10a_main/default/table\n\n"
+                    "GDP denominator: Eurostat nama_10_gdp, B1GQ, CP_MEUR. "
+                    "Column E is expenditure divided by nominal GDP "
+                    "(a fraction). This broad measure includes ordinary "
+                    "subsidies and capital transfers; it is not restricted "
+                    "to crisis-related measures."
+                ), {"author": "Source and definition", "width": 450,
+                    "height": 290})
+                # Same layout as support: C=extended support (million EUR),
+                # D=nominal GDP (million EUR), E=share. Keep the ratio live
+                # in Excel and cache the numerical result for pandas readers.
                 for i, row in df.iterrows():
+                    if pd.isna(row["support_share"]):
+                        continue  # preserve missing support/GDP as blank
                     excel_row = i + 2
-                    q4_label = f"{int(row['year'])}Q4"
-                    match_positions = gdp_df.index[
-                        (gdp_df["country"] == row["country"])
-                        & (gdp_quarter_str == q4_label)
-                    ].tolist()
-                    if not match_positions:
-                        # No matching Q4 GDP row for this country-year --
-                        # write a plain 0 (not a formula referencing an
-                        # empty/invalid cell), matching fetch_ai_investment()'s
-                        # own diagnostic warning for this same condition.
-                        worksheet.write(i + 1, col_d, 0.0)
-                        continue
-                    gdp_q4_row = match_positions[0] + 2
-                    formula = f"=(C{excel_row}/gdp!C{gdp_q4_row})*1000"
-                    share_val = row["share"]
-                    cached_share = 0.0 if pd.isna(share_val) else share_val
-                    worksheet.write_formula(i + 1, col_d, formula, value=cached_share)
+                    worksheet.write_formula(
+                        i + 1, 4, f"=C{excel_row}/D{excel_row}",
+                        value=float(row["support_share"]))
 
+            elif sheet_name == "ai_inv":
+                # Find the GDP row using the FINAL, sorted DataFrame, so
+                # the live C-cell reference matches the actual workbook.
+                _write_ai_investment_formulas(worksheet, df, sheets["gdp"])
+
+    # Keeping the existing workbook intact if collection/writing fails is
+    # particularly useful because the expanded data retrieval may take time.
+    os.replace(temporary_output, OUTPUT_FILE)
     print(f"\nDONE. Sheets written: {list(sheets.keys())}")
     for name, df in sheets.items():
         print(f"  {name}: {df.shape[0]} rows, columns={list(df.columns)}")
-    print(f"\n{OUTPUT_FILE.name} is ready -- upload it back to Claude, or run one of "
-          f"the modeling scripts locally, which read this file as their single "
-          f"local data source.")
+    print(f"\n{OUTPUT_FILE.name} is ready -- run one of the modeling scripts "
+          "locally, which read this file as their single local data source. "
+          "Review any coverage or staleness warnings above before modelling.")

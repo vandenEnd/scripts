@@ -2,8 +2,8 @@
 STANDALONE data collection: European Commission GDP growth FORECASTS
 (from AMECO's archived Spring/Autumn vintages, 2011-2025) matched
 against the subsequently REALIZED ANNUAL GDP growth (Eurostat),
-for the same 10 countries this project's other scripts use (NL, DE,
-FR, IT, ES, BE, AT, IE, FI, PT).
+for the same 20 countries this project's other scripts use (AT, BE,
+CY, DE, EE, ES, FI, FR, GR, HR, IE, IT, LT, LU, LV, MT, NL, PT, SI, SK).
 
 WHAT THIS ACTUALLY PROVIDES, stated precisely (see the chat discussion
 this script came out of): the European Commission does NOT produce
@@ -84,14 +84,23 @@ import requests
 
 OUTPUT_FILE = Path(__file__).resolve().parent / "ec_forecast_vs_realized.xlsx"
 
-COUNTRIES_ISO2 = ["NL", "DE", "FR", "IT", "ES", "BE", "AT", "IE", "FI", "PT"]
-# AMECO's own country codes for these 10 (confirmed via AMECO documentation
-# and consistent with this project's other scripts' ISO3 mapping).
+COUNTRIES_ISO2 = [
+    "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR",
+    "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK",
+]
+# AMECO country codes (AMECO Online User Manual v1.03, p. 13).
 ISO2_TO_AMECO = {
-    "NL": "NLD", "DE": "DEU", "FR": "FRA", "IT": "ITA", "ES": "ESP",
-    "BE": "BEL", "AT": "AUT", "IE": "IRL", "FI": "FIN", "PT": "PRT",
+    "AT": "AUT", "BE": "BEL", "CY": "CYP", "DE": "DEU", "EE": "EST",
+    "ES": "ESP", "FI": "FIN", "FR": "FRA", "GR": "GRC", "HR": "HRV",
+    "IE": "IRL", "IT": "ITA", "LT": "LTU", "LU": "LUX", "LV": "LVA",
+    "MT": "MLT", "NL": "NLD", "PT": "PRT", "SI": "SVN", "SK": "SVK",
 }
 AMECO_TO_ISO2 = {v: k for k, v in ISO2_TO_AMECO.items()}
+
+# Eurostat uses EL (not GR) for Greece. Convert only at the API boundary
+# so the output and merge keys consistently use this project's GR code.
+ISO2_TO_EUROSTAT = {c: ("EL" if c == "GR" else c) for c in COUNTRIES_ISO2}
+EUROSTAT_TO_ISO2 = {v: k for k, v in ISO2_TO_EUROSTAT.items()}
 
 AMECO_GDP_VARIABLE = "OVGD"  # Gross domestic product at constant (reference-year) prices, level
 
@@ -323,13 +332,13 @@ def _parse_ameco_gdp_level(zf, ameco_codes, variable_code=AMECO_GDP_VARIABLE):
             for line in sample.splitlines()[:3]:
                 print(f"      {line[:200]}")
 
-    return pd.DataFrame(rows).drop_duplicates(subset=["ameco_country", "year"])
+    return pd.DataFrame(rows, columns=["ameco_country", "year", "gdp_level"]).drop_duplicates(subset=["ameco_country", "year"])
 
 
 def fetch_ec_gdp_forecasts(countries=COUNTRIES_ISO2):
     """
     For every Spring/Autumn AMECO vintage in AMECO_VINTAGE_URLS,
-    downloads the archive, extracts real GDP level (OVGD) for the 10
+    downloads the archive, extracts real GDP level (OVGD) for the requested
     project countries, and computes THAT VINTAGE's own implied annual
     growth forecast for its target year(s) -- current year (horizon=0)
     and next year (horizon=1) -- from the levels AS REPORTED in that
@@ -356,6 +365,11 @@ def fetch_ec_gdp_forecasts(countries=COUNTRIES_ISO2):
         if levels.empty:
             print(f"  [!] No GDP level data extracted for {vintage_name} -- skipping.")
             continue
+
+        missing_codes = set(ameco_codes) - set(levels["ameco_country"])
+        if missing_codes:
+            print(f"  [!] Missing GDP level series in {vintage_name}: "
+                  f"{', '.join(sorted(AMECO_TO_ISO2[c] for c in missing_codes))}")
 
         # A Spring vintage forecasts vintage_year (horizon 0) and
         # vintage_year+1 (horizon 1); Autumn additionally often covers
@@ -416,7 +430,7 @@ def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
         "na_item": "B1GQ",
         "unit": "CLV10_MEUR",
         "s_adj": "SCA",
-        "geo": countries,
+        "geo": [ISO2_TO_EUROSTAT[c] for c in countries],
         "sinceTimePeriod": "2010-Q1",
     }
     r = requests.get(f"{EUROSTAT_BASE}/namq_10_gdp", params=params, timeout=60)
@@ -445,6 +459,7 @@ def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
 
     df = pd.DataFrame(rows)
     df = df.rename(columns={"geo": "country", "time": "quarter"})
+    df["country"] = df["country"].replace(EUROSTAT_TO_ISO2)
     df["quarter"] = pd.PeriodIndex(df["quarter"], freq="Q")
     df["gdp_level"] = pd.to_numeric(df["value"], errors="coerce")
     df = df[["country", "quarter", "gdp_level"]].dropna()
@@ -464,6 +479,10 @@ def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
 
     print(f"  [diagnostic] Realized annual GDP growth: {len(annual)} country-year "
           f"rows across {annual['country'].nunique()} countries.")
+    missing_countries = set(countries) - set(annual["country"])
+    if missing_countries:
+        print(f"  [!] No realized annual GDP growth available for: "
+              f"{', '.join(sorted(missing_countries))}")
     return annual[["country", "target_year", "realized_growth_annual_pct"]]
 
 
@@ -502,7 +521,13 @@ if __name__ == "__main__":
     print("2011-2025) vs. realized ANNUAL GDP growth (Eurostat)")
     print("=" * 70)
 
+    print(f"Configured countries ({len(COUNTRIES_ISO2)}): {', '.join(COUNTRIES_ISO2)}")
     result = build_forecast_vs_realized()
+    print(f"Countries in forecast output ({result['country'].nunique()}): "
+          f"{', '.join(sorted(result['country'].unique()))}")
+    missing_countries = set(COUNTRIES_ISO2) - set(result["country"])
+    if missing_countries:
+        print(f"[!] No forecast rows available for: {', '.join(sorted(missing_countries))}")
     result_out = result.copy()
 
     with pd.ExcelWriter(OUTPUT_FILE, engine="openpyxl") as writer:

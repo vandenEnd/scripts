@@ -1,3 +1,34 @@
+"""Scatter charts and binary-outcome panel regressions for GDP growth surprises.
+
+MODELS ESTIMATED (only these two model families):
+  LPM: Linear probability model J=1(realized GDP growth - forecast > 0),
+       estimated by least squares with country and year fixed effects.
+  CRE: Mundlak correlated random-effects probit for the same binary outcome,
+       with a country random intercept, year fixed effects, and within-country
+       deviations and country means of time-varying regressors.
+
+For each focal explanatory variable, both models use three specifications:
+  (1)/(4) Standardized previous-year X.
+  (2)/(5) X plus its interaction with the outcome-year shock dummy.
+  (3)/(6) Standardized above-median magnitude (X when above its median,
+          otherwise zero) plus its interaction with the shock dummy.
+All use country-clustered standard errors and the enabled controls below.
+The workbook also retains descriptive scatter charts, correlations, and
+country-clustered binary share comparisons; these are not additional
+panel model specifications.
+
+FOCAL EXPOSURES: ICT investment / GDP uses ai_data.xlsx ict_inv!J
+(ict_share_gdp), and selected HS exports / GDP uses hs_export!M
+(share_gdp, renamed hs_export_share_gdp internally). All descriptive
+analyses and all six model specifications use these existing ratios
+directly, lagged one year as before. No extra GDP division, percentage
+conversion, or fallback to the old non-GDP ratios is applied. Missing
+or non-finite GDP ratios are excluded. The denominator in the updated
+data collector is the annual sum of quarterly real GDP from sheet gdp.
+"""
+
+from pathlib import Path
+
 import pandas as pd
 import numpy as np
 import openpyxl
@@ -8,13 +39,29 @@ from openpyxl.styles import Font, Alignment, PatternFill
 
 
 # ----------------------------------------------------------------------
+# USER OPTION: Data folder / file paths
+# ----------------------------------------------------------------------
+# By default, read the input workbooks from the folder containing this
+# script, regardless of VS Code's / PowerShell's current working directory.
+# If your workbooks reside elsewhere, set DATA_DIR to that folder, e.g.:
+# DATA_DIR = Path(r"C:\Users\endbu\Downloads")
+DATA_DIR = Path(__file__).resolve().parent
+FORECAST_FILE = DATA_DIR / "ec_forecast_vs_realized.xlsx"
+AI_DATA_FILE = DATA_DIR / "ai_data.xlsx"
+OUTPUT_FILE = DATA_DIR / "ict_growth_surprise_scatter.xlsx"
+
+
+# ----------------------------------------------------------------------
 # USER OPTION: Country panel
 # ----------------------------------------------------------------------
-# Edit this one line to change the countries used throughout the script.
+# Edit this list to change the countries used throughout the script.
 # Use uppercase ISO-2 country codes. The selection is applied to the
 # forecast data and every country-level ai_data.xlsx source before any
 # merges, charts, bivariate tests, or regressions are constructed.
-PANEL_COUNTRIES = ["AT", "BE", "DE", "ES", "FI", "FR", "IE", "IT", "NL", "PT"]
+PANEL_COUNTRIES = [
+    "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR",
+    "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK",
+]
 
 
 # ----------------------------------------------------------------------
@@ -28,23 +75,32 @@ SHOCK_YEARS = [2020, 2022, 2025]
 # ----------------------------------------------------------------------
 # USER OPTIONS: Regression controls
 # ----------------------------------------------------------------------
+# False: omit extended government support (default retains the prior controls).
+# True: use column E of support_ext (or support ext) in ai_data.xlsx,
+#       i.e. (D3PAY + D92PAY + D99PAY) / nominal GDP, in outcome year t.
+#       Standardized in each LPM and CRE estimation sample; no extra lag
+#       or GDP division is applied to this already-computed ratio.
+INCLUDE_EXTENDED_SUPPORT_CONTROL = False
+
 # False: omit the State Aid control.
 # True: add standardized [State aid expenditure in year t / nominal GDP
-#       in year t-1] to every OLS, LPM, CRE-probit, and logit regression.
+#       in year t-1] to every LPM and CRE-probit regression.
 INCLUDE_STATE_AID_CONTROL = True
 # False: omit trade openness. True: add previous-year trade openness
-# (t-1 for an outcome in year t) to every OLS, LPM, CRE-probit, and logit regression.
+# (t-1 for an outcome in year t) to every LPM and CRE-probit regression.
 INCLUDE_TRADE_OPENNESS_CONTROL = True
 
 # False: omit forecast-type fixed effects.
-# True: add a saturated four-category forecast-type control to every OLS,
-# LPM, CRE-probit, and logit regression. It is represented by the three terms
+# True: add a saturated four-category forecast-type control to every LPM
+# and CRE-probit regression. It is represented by the three terms
 # Autumn, horizon t+1, and Autumn x horizon t+1; Spring forecasts for year t
 # are the omitted reference category. These terms control for systematic
 # differences between Spring/Autumn forecasts and between t/t+1 horizons,
 # without allowing the focal ICT/AI coefficient itself to vary by type.
 INCLUDE_FORECAST_TYPE_FIXED_EFFECTS = True
 
+EXTENDED_SUPPORT_CONTROL_RAW = "extended_support_share"
+EXTENDED_SUPPORT_CONTROL_STD = "extended_support_share_std"
 STATE_AID_CONTROL_RAW = "state_aid_over_lagged_gdp"
 STATE_AID_CONTROL_STD = "state_aid_over_lagged_gdp_std"
 TRADE_OPENNESS_CONTROL_RAW = "trade_openness"
@@ -131,8 +187,21 @@ SHOCK_YEARS_LIST_TEXT = ", ".join(str(year) for year in SHOCK_YEARS)
 
 
 # --- Load source data ---
+# Check both input paths before doing any data processing. Do not silently
+# search other folders or substitute an older workbook with the same name.
+missing_workbooks = [p for p in (FORECAST_FILE, AI_DATA_FILE) if not p.is_file()]
+if missing_workbooks:
+    missing_text = "\n".join(f"  - {p}" for p in missing_workbooks)
+    raise SystemExit(
+        f"Input workbook(s) not found:\n{missing_text}\n\n"
+        "Place both workbooks in the folder containing this script, or edit "
+        "DATA_DIR at the top to point to their actual folder."
+    )
+print(f"Data folder: {DATA_DIR}")
+print(f"Forecast workbook: {FORECAST_FILE}")
+print(f"AI data workbook: {AI_DATA_FILE}")
 forecast = restrict_to_country_panel(
-    pd.read_excel("ec_forecast_vs_realized.xlsx"),
+    pd.read_excel(FORECAST_FILE),
     "ec_forecast_vs_realized.xlsx",
 )
 
@@ -179,23 +248,103 @@ if INCLUDE_FORECAST_TYPE_FIXED_EFFECTS:
     forecast["autumn_x_horizon_t1"] = (
         forecast["autumn"] * forecast["horizon_t1"])
 
-ict = pd.read_excel("ai_data.xlsx", sheet_name="ict_inv")[["country", "year", "ict_share"]]
-ict = restrict_to_country_panel(ict, "ai_data.xlsx: ict_inv")
-ict = ict.rename(columns={"year": "target_year"})
-hs_export = pd.read_excel("ai_data.xlsx", sheet_name="hs_export")[["country", "year", "share"]]
-hs_export = restrict_to_country_panel(hs_export, "ai_data.xlsx: hs_export")
-hs_export = hs_export.rename(columns={"year": "target_year", "share": "hs_export_share"})
+def load_gdp_ratio(workbook_path, sheet_name, column_letter, source_header, analysis_col):
+    """Read the exact GDP-ratio column, never the older non-GDP share."""
+    source = f"{workbook_path}: {sheet_name}!{column_letter}"
+    expected_columns = ["country", "year", source_header]
+    try:
+        raw = pd.read_excel(
+            workbook_path, sheet_name=sheet_name, usecols=f"A:B,{column_letter}")
+    except ValueError as exc:
+        raise ValueError(
+            f"{source}: required GDP ratio '{source_header}' is missing or "
+            "cannot be read. Run the updated data collection script to "
+            "regenerate ai_data.xlsx before running this analysis."
+        ) from exc
+    if list(raw.columns) != expected_columns:
+        raise ValueError(
+            f"{source}: expected headers {expected_columns}, got "
+            f"{list(raw.columns)}. Run the updated data collection script; "
+            "the old non-GDP share will not be substituted.")
+    raw = restrict_to_country_panel(raw, source)
+    year = pd.to_numeric(raw["year"], errors="coerce")
+    if year.isna().any() or (year % 1 != 0).any():
+        raise ValueError(f"{source}: invalid country-year observations.")
+    raw["year"] = year.astype(int)
+    if raw.duplicated(["country", "year"]).any():
+        raise ValueError(f"{source}: duplicate country-year observations.")
+    ratio = pd.to_numeric(raw[source_header], errors="coerce")
+    valid = np.isfinite(ratio)
+    # The collector leaves incomplete GDP years blank. Exclude these rows
+    # consistently from scatter charts, correlations, median splits,
+    # shock-year comparisons and every regression, rather than treating
+    # a missing GDP ratio as zero or borrowing another year's value.
+    if not valid.any():
+        raise ValueError(
+            f"{source}: no numeric GDP ratios were found. Regenerate the "
+            "workbook or recalculate/save the Excel formulas first.")
+    raw[source_header] = ratio
+    raw = raw.loc[valid].copy()
+    print(f"GDP-ratio source: {sheet_name}!{column_letter} ({source_header}); "
+          f"{len(raw)} valid country-year ratios, "
+          f"{int((~valid).sum())} missing/non-finite rows excluded.")
+    return raw.rename(columns={"year": "target_year", source_header: analysis_col})
 
-ai_inv = pd.read_excel("ai_data.xlsx", sheet_name="ai_inv")[["country", "year", "share"]]
+
+ict = load_gdp_ratio(AI_DATA_FILE, "ict_inv", "J", "ict_share_gdp", "ict_share_gdp")
+hs_export = load_gdp_ratio(AI_DATA_FILE, "hs_export", "M", "share_gdp", "hs_export_share_gdp")
+
+ai_inv = pd.read_excel(AI_DATA_FILE, sheet_name="ai_inv")[["country", "year", "share"]]
 ai_inv = restrict_to_country_panel(ai_inv, "ai_data.xlsx: ai_inv")
 ai_inv = ai_inv.rename(columns={"year": "target_year", "share": "ai_inv_share"})
+
+def load_extended_support_control(workbook_path):
+    """Use exactly the already-computed support/GDP ratio in column E."""
+    with pd.ExcelFile(workbook_path) as book:
+        # The previous data collector wrote "support ext"; accept both
+        # spellings without renaming or modifying the input workbook.
+        sheet = next((name for name in ("support_ext", "support ext")
+                      if name in book.sheet_names), None)
+        if sheet is None:
+            raise ValueError(
+                f"{workbook_path}: extended support is enabled, but neither "
+                "'support_ext' nor 'support ext' exists. Disable the option "
+                "or run the updated data collector first.")
+        raw = pd.read_excel(book, sheet_name=sheet, usecols="A:B,E")
+    if list(raw.columns[:2]) != ["country", "year"] or raw.shape[1] != 3:
+        raise ValueError(f"{workbook_path}: {sheet} must contain country in A, "
+                         "year in B and the support/GDP ratio in E.")
+    raw.columns = ["country", "target_year", EXTENDED_SUPPORT_CONTROL_RAW]
+    raw = restrict_to_country_panel(raw, f"{workbook_path}: {sheet}")
+    year = pd.to_numeric(raw["target_year"], errors="coerce")
+    if year.isna().any() or (year % 1 != 0).any():
+        raise ValueError(f"{workbook_path}: {sheet} contains invalid years.")
+    raw["target_year"] = year.astype(int)
+    ratio = pd.to_numeric(raw[EXTENDED_SUPPORT_CONTROL_RAW], errors="coerce")
+    raw[EXTENDED_SUPPORT_CONTROL_RAW] = ratio.where(np.isfinite(ratio))
+    if raw.duplicated(["country", "target_year"]).any():
+        raise ValueError(f"{workbook_path}: {sheet} contains duplicate country-year rows.")
+    if raw[EXTENDED_SUPPORT_CONTROL_RAW].notna().sum() == 0:
+        raise ValueError(f"{workbook_path}: {sheet} column E contains no numeric ratios. "
+                         "Check that Excel formulas have cached results.")
+    raw["extended_support_source_year"] = raw["target_year"]
+    print(f"Extended support source: {sheet}!E; "
+          f"{raw[EXTENDED_SUPPORT_CONTROL_RAW].notna().sum()} non-missing ratios.")
+    return raw
+
+
+extended_support_control = (
+    load_extended_support_control(AI_DATA_FILE)
+    if INCLUDE_EXTENDED_SUPPORT_CONTROL else None
+)
+
 
 # Build the optional control only when requested. Column C of sheet "support"
 # supplies State aid expenditure at t; column D supplies nominal GDP, shifted
 # one year forward so outcome/control year t uses GDP from t-1. This removes
 # the contemporaneous-GDP denominator effect without lagging the aid numerator.
 if INCLUDE_STATE_AID_CONTROL:
-    support_raw = pd.read_excel("ai_data.xlsx", sheet_name="support")[[
+    support_raw = pd.read_excel(AI_DATA_FILE, sheet_name="support")[[
         "country", "year", "state_aid_m_eur", "gdp_m_eur"
     ]]
     support_raw = restrict_to_country_panel(
@@ -221,7 +370,7 @@ else:
 
 if INCLUDE_TRADE_OPENNESS_CONTROL:
     trade_openness_control = pd.read_excel(
-        "ai_data.xlsx", sheet_name="trade_openness"
+        AI_DATA_FILE, sheet_name="trade_openness"
     )[["country", "year", TRADE_OPENNESS_CONTROL_RAW]]
     trade_openness_control = restrict_to_country_panel(
         trade_openness_control, "ai_data.xlsx: trade_openness")
@@ -242,9 +391,9 @@ else:
 # (rolling-window correlation matched a manual same-window
 # calculation exactly; the annual average matched a manual mean of
 # that year's quarterly values exactly).
-index_nat = pd.read_excel("ai_data.xlsx", sheet_name="index_nat")[["country", "quarter", "log_ret"]]
+index_nat = pd.read_excel(AI_DATA_FILE, sheet_name="index_nat")[["country", "quarter", "log_ret"]]
 index_nat = restrict_to_country_panel(index_nat, "ai_data.xlsx: index_nat")
-index_sox = pd.read_excel("ai_data.xlsx", sheet_name="index_sox")[["quarter", "log_ret"]]
+index_sox = pd.read_excel(AI_DATA_FILE, sheet_name="index_sox")[["quarter", "log_ret"]]
 index_sox = index_sox.rename(columns={"log_ret": "sox_log_ret"})
 idx_merged = index_nat.merge(index_sox, on="quarter", how="inner")
 idx_merged["quarter"] = pd.PeriodIndex(idx_merged["quarter"], freq="Q")
@@ -287,6 +436,12 @@ merged_ai_inv = forecast.merge(ai_inv_lagged, on=["country", "target_year"], how
 def add_regression_controls(df):
     """Attach the optional controls without changing the focal X variables."""
     controlled = df
+    if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+        controlled = controlled.merge(
+            extended_support_control,
+            on=["country", "target_year"],
+            how="left", validate="many_to_one",
+        )
     if INCLUDE_STATE_AID_CONTROL:
         controlled = controlled.merge(
             support_control,
@@ -310,6 +465,9 @@ merged_corr = add_regression_controls(merged_corr)
 merged_ai_inv = add_regression_controls(merged_ai_inv)
 print(f"Country panel ({len(PANEL_COUNTRIES)}): {', '.join(PANEL_COUNTRIES)}")
 print(f"Shock years ({len(SHOCK_YEARS)}): {SHOCK_YEARS_LIST_TEXT}")
+print("Extended support regression control: "
+      + ("ON -- standardized support/GDP ratio, year t (column E)"
+         if INCLUDE_EXTENDED_SUPPORT_CONTROL else "OFF"))
 print("State Aid regression control: "
       + ("ON -- standardized Aid(t)/GDP(t-1)"
          if INCLUDE_STATE_AID_CONTROL else "OFF"))
@@ -320,9 +478,9 @@ print("Forecast-type fixed effects: "
       + ("ON -- Autumn + horizon(t+1) + Autumn x horizon(t+1); "
          "Spring/t is the reference category"
          if INCLUDE_FORECAST_TYPE_FIXED_EFFECTS else "OFF"))
-print(f"previous-year ict_share merge: {len(merged_ict)} rows "
+print(f"previous-year ict_share_gdp merge: {len(merged_ict)} rows "
       f"(from {len(forecast)} forecast rows)")
-print(f"previous-year hs_export share merge: {len(merged_hs)} rows "
+print(f"previous-year hs_export_share_gdp merge: {len(merged_hs)} rows "
       f"(from {len(forecast)} forecast rows)")
 print(f"previous-year stock/semis correlation merge: {len(merged_corr)} rows "
       f"(from {len(forecast)} forecast rows)")
@@ -374,15 +532,11 @@ def write_data_sheet(wb, sheet_name, df, explanatory_col, explanatory_header):
 
 
 def write_chart_sheet(wb, sheet_name, data_ws, last_row, title, x_title, marker_color,
-                       trendline=False, show_legend=False,
+                       show_legend=False,
                        x_min=None, x_max=None, x_major=None,
                        y_min=None, y_max=None, y_major=None):
     """Native, editable Excel scatter chart: X=explanatory column (H),
     Y=growth_surprise_pct (G), points only (no connecting line).
-    trendline=True adds a linear regression line PLUS live
-    SLOPE/INTERCEPT/RSQ formulas next to the chart (columns J:K), so
-    the visual trend is backed by an exact number, not eyeballing.
-
     show_legend: defaults to False -- with only ONE series on this
     chart, a legend showing just "Country-year observations" adds
     nothing (and was the setting in place when the "list of individual
@@ -392,15 +546,13 @@ def write_chart_sheet(wb, sheet_name, data_ws, last_row, title, x_title, marker_
     x_min/x_max/x_major, y_min/y_max/y_major: OPTIONAL explicit axis
     bounds/step -- left at None (auto-scale) by default, since this
     function is REUSED for several very different explanatory
-    variables (ict_share ~0-0.2, hs_export_share ~0.0004, stock_corr
+    variables (ICT investment/GDP, HS exports/GDP, stock_corr
     ~-1 to 1, target_year ~2011-2026) that cannot share one hardcoded
     scale. Pass explicit values only for a SPECIFIC call site where
     you want to force a fixed scale (e.g. to exactly match another
     chart's axes for visual comparison) -- every other call site stays
     auto-scaled unaffected.
     """
-    from openpyxl.chart.trendline import Trendline
-
     chart = ScatterChart()
     # EXPLICIT scatterStyle: openpyxl leaves this unset (None) by
     # default, which means the raw saved XML has NO <scatterStyle>
@@ -453,8 +605,6 @@ def write_chart_sheet(wb, sheet_name, data_ws, last_row, title, x_title, marker_
     series.marker.graphicalProperties.line.solidFill = marker_color
     series.graphicalProperties = GraphicalProperties()
     series.graphicalProperties.line.noFill = True
-    if trendline:
-        series.trendline = Trendline(trendlineType="linear", dispEq=True, dispRSqr=True)
     chart.series.append(series)
 
     if not show_legend:
@@ -469,20 +619,6 @@ def write_chart_sheet(wb, sheet_name, data_ws, last_row, title, x_title, marker_
     ws_chart = wb.create_sheet(sheet_name)
     ws_chart.add_chart(chart, "B2")
 
-    if trendline:
-        g_range = f"'{data_ws.title}'!$G$2:$G${last_row}"
-        h_range = f"'{data_ws.title}'!$H$2:$H${last_row}"
-        labels = ["Slope (pp per year)", "Intercept", "R-squared", "Correlation"]
-        formulas = [f"=SLOPE({g_range},{h_range})", f"=INTERCEPT({g_range},{h_range})",
-                    f"=RSQ({g_range},{h_range})", f"=CORREL({g_range},{h_range})"]
-        for i, (label, formula) in enumerate(zip(labels, formulas)):
-            c1 = ws_chart.cell(row=2 + i, column=13, value=label)
-            c1.font = bold
-            c2 = ws_chart.cell(row=2 + i, column=14, value=formula)
-            c2.number_format = "0.0000"
-        ws_chart.column_dimensions["M"].width = 22
-        ws_chart.column_dimensions["N"].width = 14
-
     return ws_chart
 
 
@@ -494,18 +630,26 @@ def write_chart_sheet(wb, sheet_name, data_ws, last_row, title, x_title, marker_
 ws_summary = wb.create_sheet("summary", 0)
 title_cell = ws_summary.cell(row=1, column=2, value="Correlation ICT/AI & growth surprises")
 title_cell.font = Font(bold=True, size=14)
+ws_summary.cell(row=2, column=1, value=(
+    "ICT investment/GDP: ict_inv!J (ict_share_gdp); "
+    "HS exports/GDP: hs_export!M (share_gdp). "
+    "Both use the previous year's ratio to real GDP as supplied; "
+    "missing ratios are excluded."
+)).font = Font(italic=True, size=9)
 
-# --- Six (data, chart) sheet pairs: 3 explanatory variables x 3 periods ---
+# --- Data/chart sheet pairs: four explanatory variables x three periods ---
+# Preserve the legacy tab keys (ict_share, hs_export_share) for existing
+# workbook references; the separate data-column arguments now use GDP ratios.
 specs = [
-    ("ict_share", merged_ict, "ict_share", "Previous-year ICT investment share", "1F77B4",
-     "vs. Previous-year ICT investment share"),
-    ("hs_export_share", merged_hs, "hs_export_share", "Previous-year AI/ICT-related HS export share", "D62728",
-     "vs. Previous-year AI/ICT-related HS export share"),
+    ("ict_share", merged_ict, "ict_share_gdp", "Previous-year ICT investment / GDP", "1F77B4",
+     "vs. Previous-year ICT investment / GDP"),
+    ("hs_export_share", merged_hs, "hs_export_share_gdp", "Previous-year AI/ICT-related HS exports / GDP", "D62728",
+     "vs. Previous-year AI/ICT-related HS exports / GDP"),
     ("stock_corr", merged_corr, "stock_semis_corr_annual",
      "Previous-year national vs. semiconductor index correlation (8Q rolling, annualized)", "2CA02C",
      "vs. previous-year national-semiconductor index correlation"),
     ("ai_inv_share", merged_ai_inv, "ai_inv_share",
-     "Previous-year AI incoming investment share (per avg. quarterly GDP)", "E377C2",
+     "Previous-year AI incoming investment share (per latest available quarterly GDP)", "E377C2",
      "vs. Previous-year AI incoming investment share"),
 ]
 periods = [
@@ -531,16 +675,13 @@ for var_key, df, col, header, color, title_suffix in specs:
             f"chart_{var_key}_{period_key}", f"period sheets, var_key={var_key!r}")
         ws_data, last_row = write_data_sheet(wb, data_sheet_name, df_period, col, header)
         chart_title = f"Growth surprise {title_suffix} -- {period_label}"
-        # Fixed axis scale ONLY for ict_share/full, to exactly match a
-        # previously reviewed reference chart for that specific
-        # combination -- every other chart stays auto-scaled (passing
-        # these bounds into every call would badly distort
-        # hs_export_share and stock_corr, which sit on completely
-        # different scales).
+        # The previous fixed ICT x-axis was calibrated to investment/GFCF,
+        # not investment/GDP. Auto-scale x so GDP-ratio points are visible
+        # without clipping or unnecessary empty space; retain the reviewed
+        # full-sample ICT chart's y-axis settings.
         axis_kwargs = {}
         if var_key == "ict_share" and period_key == "full":
-            axis_kwargs = dict(x_min=0, x_max=0.20, x_major=0.02,
-                                y_min=-20, y_max=25, y_major=5)
+            axis_kwargs = dict(y_min=-20, y_max=25, y_major=5)
         write_chart_sheet(wb, chart_sheet_name, ws_data, last_row, chart_title, header, color,
                            **axis_kwargs)
         sheet_registry[header][period_label] = (data_sheet_name, last_row)
@@ -748,7 +889,7 @@ def write_summary_block(ws_summary, next_row, source_sheet_name, data_sheet_titl
     # range (e.g. NL's own value never fell below the median for this
     # particular variable/period), COUNTIFS(country_range,"NL") is 0,
     # and dividing by it would raise a genuine #DIV/0! -- confirmed
-    # from a live run (ict_share and hs_export's "below" columns both
+    # from an earlier run (ICT and HS exports' "below" columns both
     # hit this for NL). "n/a" makes that explicit rather than leaving
     # a raw Excel error in the cell.
     nl_cell_full = ws_summary.cell(
@@ -929,8 +1070,8 @@ def write_special_years_chart(wb, var_key, raw_forecast, raw_explanatory, col, h
     # without it, an EARLIER round's horizon=1 forecast (e.g.
     # Spring2019 forecasting 2020 one year ahead) would ALSO match
     # "target_year=2020", duplicating each country -- confirmed from a
-    # real run producing 34 rows instead of the expected 30 (10
-    # countries x 3 years) back when this was Spring-only. horizon==0
+    # real run producing more rows than expected when this was Spring-only.
+    # horizon==0
     # restricts this to specifically the CURRENT-year forecast made in
     # that same year's own round (i.e. vintage=="Spring{target_year}"
     # or "Autumn{target_year}"), matching "that year's own forecast,
@@ -1130,28 +1271,28 @@ all_share_tests = {}  # var_label -> country-clustered comparison results
 
 header_row = summary_row + 1
 summary_row, cluster_props = write_clustered_time_chart(
-    wb, "ict_share", merged_ict, "ict_share", "Previous-year ICT investment share", "AEC7E8", "1F77B4",
+    wb, "ict_share", merged_ict, "ict_share_gdp", "Previous-year ICT investment / GDP", "AEC7E8", "1F77B4",
     ws_summary, summary_row, col_offset=0)
 _, yrs_props, yrs_df_ict = write_special_years_chart(
-    wb, "ict_share", forecast, ict, "ict_share", "Previous-year ICT investment share", "FF7F0E",
+    wb, "ict_share", forecast, ict, "ict_share_gdp", "Previous-year ICT investment / GDP", "FF7F0E",
     ws_summary, header_row - 1, col_offset=4)
-all_share_tests["Previous-year ICT investment share"] = add_significance_stars(
+all_share_tests["Previous-year ICT investment / GDP"] = add_significance_stars(
     ws_summary, header_row, cluster_props, yrs_props)
-block_header_rows["Previous-year ICT investment share"] = header_row
-all_props["Previous-year ICT investment share"] = (cluster_props, yrs_props)
+block_header_rows["Previous-year ICT investment / GDP"] = header_row
+all_props["Previous-year ICT investment / GDP"] = (cluster_props, yrs_props)
 
 header_row = summary_row + 1
 summary_row, cluster_props = write_clustered_time_chart(
-    wb, "hs_export", merged_hs, "hs_export_share", "Previous-year AI/ICT-related HS export share",
+    wb, "hs_export", merged_hs, "hs_export_share_gdp", "Previous-year AI/ICT-related HS exports / GDP",
     "FFBB78", "D62728", ws_summary, summary_row, col_offset=0)
 _, yrs_props, yrs_df_hs = write_special_years_chart(
-    wb, "hs_export_share", forecast, hs_export, "hs_export_share",
-    "Previous-year AI/ICT-related HS export share", "9467BD",
+    wb, "hs_export_share", forecast, hs_export, "hs_export_share_gdp",
+    "Previous-year AI/ICT-related HS exports / GDP", "9467BD",
     ws_summary, header_row - 1, col_offset=4)
-all_share_tests["Previous-year AI/ICT-related HS export share"] = add_significance_stars(
+all_share_tests["Previous-year AI/ICT-related HS exports / GDP"] = add_significance_stars(
     ws_summary, header_row, cluster_props, yrs_props)
-all_props["Previous-year AI/ICT-related HS export share"] = (cluster_props, yrs_props)
-block_header_rows["Previous-year AI/ICT-related HS export share"] = header_row
+all_props["Previous-year AI/ICT-related HS exports / GDP"] = (cluster_props, yrs_props)
+block_header_rows["Previous-year AI/ICT-related HS exports / GDP"] = header_row
 
 header_row = summary_row + 1
 summary_row, cluster_props = write_clustered_time_chart(
@@ -1170,12 +1311,12 @@ block_header_rows["Previous-year national vs. semiconductor index correlation"] 
 header_row = summary_row + 1
 summary_row, cluster_props = write_clustered_time_chart(
     wb, "ai_inv_share", merged_ai_inv, "ai_inv_share",
-    "Previous-year AI incoming investment share (per avg. quarterly GDP)", "F7B6D2", "E377C2",
+    "Previous-year AI incoming investment share (per latest available quarterly GDP)", "F7B6D2", "E377C2",
     ws_summary, summary_row, col_offset=0)
 # The special-year comparison also aligns every exposure to t-1.
 _, yrs_props, _ = write_special_years_chart(
     wb, "ai_inv_share", forecast, ai_inv, "ai_inv_share",
-    "Previous-year AI incoming investment share (per avg. quarterly GDP)", "17BECF",
+    "Previous-year AI incoming investment share (per latest available quarterly GDP)", "17BECF",
     ws_summary, header_row - 1, col_offset=4)
 all_share_tests["Previous-year AI incoming investment share"] = add_significance_stars(
     ws_summary, header_row, cluster_props, yrs_props)
@@ -1205,8 +1346,8 @@ ws_summary.cell(
 #   row+2 (NL row):      G-type -- below vs below, shock vs all years
 #   row+3 (blank row):   both H-type tests -- across periods and within shocks
 j_col_specs = [
-    "Previous-year ICT investment share",
-    "Previous-year AI/ICT-related HS export share",
+    "Previous-year ICT investment / GDP",
+    "Previous-year AI/ICT-related HS exports / GDP",
     "Previous-year national vs. semiconductor index correlation",
     "Previous-year AI incoming investment share",
 ]
@@ -1243,26 +1384,14 @@ ws_summary.column_dimensions["A"].width = 30
 for col_letter in ("B", "C", "D", "F", "G", "H"):
     ws_summary.column_dimensions[col_letter].width = 18
 
-# --- Panel regressions: growth_surprise = const + country FE + time
-# FE + beta*explanatory_var, for each of the three explanatory
-# variables, using the SAME data that feeds the "_full" sheets
-# (merged_ict/merged_hs/merged_corr, unfiltered by period). Computed
-# directly from the in-memory DataFrames (not by reading back the
-# Excel formulas), since growth_surprise_pct is itself a live Excel
-# formula with no cached value until the file is opened/recalculated --
-# computing it here in Python from realized/forecast avoids that
-# entirely and guarantees this regression uses the exact same numbers
-# the "_full" sheets display.
-#
-# All OLS, LPM, logit, and CRE-probit regressions below use country-clustered
-# sandwich standard errors with the same finite-sample correction,
-# equivalent to Stata's vce(cluster country_id).
+# --- Binary-outcome panel models: LPM and Mundlak CRE probit.
+# Both use country-clustered sandwich inference.
 from scipy import stats as _stats
 
 
 def _country_clustered_cov(bread, score_obs, cluster_labels, estimator_name):
     """
-    Country-clustered sandwich covariance used by OLS, LPM, logit, and probit.
+    Country-clustered sandwich covariance for the linear probability model.
     `bread` is the inverse information matrix appropriate to the estimator;
     `score_obs` contains one score vector per observation. Scores are summed
     within country before forming the sandwich meat. The finite-sample factor
@@ -1290,18 +1419,13 @@ def _country_clustered_cov(bread, score_obs, cluster_labels, estimator_name):
     return cov, n_clusters
 
 
-def panel_ols_two_way_fe(df, y_col, x_col, entity_col="country", time_col="target_year",
-                          extra_cols=None, _estimator_name="OLS"):
-    """
-    extra_cols: optional list of ADDITIONAL regressor column names
-    already present in df (e.g. an interaction term X*shock_dummy) --
-    included alongside x_col, country FE, and time FE. Coefficients
-    for every column in extra_cols are returned in "extra" (a dict
-    keyed by column name), in the same shape as the main beta/se/
-    t_stat/p_value.
+def panel_lpm_two_way_fe(df, y_col, x_col, entity_col="country",
+                         time_col="target_year", extra_cols=None):
+    """Two-way fixed-effects LPM, estimated by least squares on a binary outcome.
 
-    Standard errors are country-clustered by entity_col, using the same
-    sandwich estimator and finite-sample correction as logit and probit.
+    Outcome is 1 if y_col > 0, otherwise 0; missing values are excluded.
+    Country and year dummies, country-clustered covariance and cluster-t
+    inference are identical to the original LPM implementation.
     """
     extra_cols = extra_cols or []
     needed_cols = (
@@ -1320,7 +1444,7 @@ def panel_ols_two_way_fe(df, y_col, x_col, entity_col="country", time_col="targe
         entity_dummies,
         time_dummies,
     ], axis=1)
-    y = d[y_col].astype(float).values
+    y = (d[y_col] > 0).astype(float).to_numpy()
     X_mat = X.values
 
     beta_hat, _, _, _ = np.linalg.lstsq(X_mat, y, rcond=None)
@@ -1331,7 +1455,7 @@ def panel_ols_two_way_fe(df, y_col, x_col, entity_col="country", time_col="targe
     bread = np.linalg.pinv(X_mat.T @ X_mat)
     score_obs = X_mat * resid[:, None]
     cov, n_clusters = _country_clustered_cov(
-        bread, score_obs, d[entity_col].to_numpy(), _estimator_name
+        bread, score_obs, d[entity_col].to_numpy(), "LPM"
     )
     se_all = np.sqrt(np.abs(np.diag(cov)))
     cluster_dof = n_clusters - 1
@@ -1355,313 +1479,6 @@ def panel_ols_two_way_fe(df, y_col, x_col, entity_col="country", time_col="targe
     return {
         **main, "extra": extra,
         "const": const_hat, "r_squared": r_squared, "n_obs": n_obs,
-        "n_entities": len(entities), "n_periods": len(periods),
-        "n_clusters": n_clusters,
-    }
-
-
-def panel_lpm_two_way_fe(df, y_col, x_col, entity_col="country",
-                         time_col="target_year", extra_cols=None):
-    """Two-way fixed-effects linear probability model estimated by OLS.
-
-    The dependent variable is 1 when ``y_col`` is strictly positive and 0
-    otherwise. Missing values of ``y_col`` remain missing and are therefore
-    excluded rather than incorrectly being coded as zero. Estimation, country
-    and time dummy fixed effects, country-clustered sandwich covariance,
-    finite-sample correction, and cluster-t inference are exactly those used
-    by :func:`panel_ols_two_way_fe`.
-
-    Because the focal continuous regressors are standardized before this
-    function is called, a coefficient of 0.05 means a one-standard-deviation
-    increase is associated with a 0.05 (five-percentage-point) change in the
-    probability of a positive growth surprise, holding the other regressors
-    and fixed effects constant.
-    """
-    binary_col = "__positive_growth_surprise"
-    d = df.copy()
-    d[binary_col] = np.where(
-        d[y_col].isna(), np.nan, (d[y_col] > 0).astype(float))
-    return panel_ols_two_way_fe(
-        d, binary_col, x_col, entity_col=entity_col, time_col=time_col,
-        extra_cols=extra_cols, _estimator_name="LPM")
-
-
-def panel_logit_two_way_fe(df, y_col, x_col, entity_col="country", time_col="target_year",
-                            extra_cols=None):
-    """
-    Two-way fixed-effects LOGIT, estimating P(y_col > 0 | X) instead of
-    OLS's E[y_col | X] -- i.e. does X make a POSITIVE growth surprise
-    more LIKELY, as opposed to panel_ols_two_way_fe()'s "does X raise
-    the average SIZE of the surprise". y_col is binarized internally
-    (1 if > 0, else 0) -- the function itself does the split, so the
-    caller passes the SAME continuous growth_surprise column used for
-    the OLS tables above.
-
-    Standard errors are country-clustered by entity_col, using the same
-    sandwich estimator and finite-sample correction as OLS and probit.
-
-    HONESTY NOTE on why logit (not probit) and what this specification
-    does and does NOT solve, stated plainly because the choice was
-    made explicitly for this reason: the classic "incidental parameters
-    problem" (Neyman-Scott 1948) is that, in nonlinear panel models
-    with a fixed effect per entity, the number of entity-specific
-    parameters grows with the number of entities (here, 10 countries)
-    even as each entity contributes only a few observations -- this
-    contaminates the COMMON parameter (beta) estimate too, not just
-    the fixed effects themselves. Chamberlain (1980) showed that LOGIT
-    specifically has a special property PROBIT does not: conditioning
-    the likelihood on each entity's own total count of successes (a
-    sufficient statistic) lets the entity fixed effects be eliminated
-    from the likelihood ENTIRELY, giving a consistent beta regardless
-    of how few observations each entity has. This is what people mean
-    when they say "logit avoids the incidental parameters problem
-    where probit doesn't."
-
-    BUT -- and this is the crucial caveat -- that specific property
-    belongs to CONDITIONAL (fixed-effects) logit, which conditions out
-    the entity effects analytically and DROPS entities with no
-    within-entity variation in the outcome (an entity that is always
-    positive or always negative contributes nothing to the conditional
-    likelihood). What is implemented HERE is the more straightforward
-    LSDV-style logit -- entity and time fixed effects as ordinary
-    dummy variables in a standard (unconditional) MLE, matching the
-    exact same dummy-variable specification style already used for
-    the OLS tables above, for consistency and because a genuine
-    two-way (country AND year) conditional logit is a substantially
-    larger, non-standard undertaking (the classical conditional-logit
-    result is built for a SINGLE fixed effect, not two crossed ones).
-    Unconditional dummy-variable logit does NOT have Chamberlain's
-    sufficient-statistic property -- it can still be biased in exactly
-    the way probit-with-dummies is, especially with 10 countries x
-    ~15-20 years and correspondingly few observations per country. Any
-    country with an outcome that is entirely 0s or entirely 1s across
-    all its observations is a visible symptom of this (the model wants
-    to push that country's own dummy coefficient toward +/-infinity) --
-    flagged explicitly below via a diagnostic warning rather than left
-    to silently produce a huge, meaningless coefficient and standard
-    error.
-    """
-    extra_cols = extra_cols or []
-    needed_cols = (
-        [y_col, x_col, entity_col, time_col]
-        + extra_cols + FORECAST_TYPE_CONTROL_COLS
-    )
-    d = df[needed_cols].dropna().copy()
-    n_obs = len(d)
-    entities = sorted(d[entity_col].unique())
-    periods = sorted(d[time_col].unique())
-
-    y_binary = (d[y_col] > 0).astype(float)
-    # Diagnostic: entities with NO within-entity variation in the
-    # binary outcome (always positive or always negative surprises)
-    # are the visible symptom of the incidental-parameters problem
-    # described above -- their own dummy coefficient is poorly
-    # identified (pushed toward +/-infinity in the unconditional MLE).
-    per_entity_variation = y_binary.groupby(d[entity_col]).nunique()
-    degenerate_entities = per_entity_variation[per_entity_variation < 2].index.tolist()
-    if degenerate_entities:
-        print(f"    [!] WARNING (logit): {degenerate_entities} have a "
-              f"constant (all-positive or all-negative) growth_surprise sign "
-              f"across every observation in this sample -- their own entity "
-              f"dummy is poorly identified in this unconditional (LSDV-style) "
-              f"logit. Coefficients/SEs below may be unstable; treat with "
-              f"extra caution (see this function's own docstring for why).")
-
-    entity_dummies = pd.get_dummies(d[entity_col], prefix="ent", drop_first=True, dtype=float)
-    time_dummies = pd.get_dummies(d[time_col], prefix="t", drop_first=True, dtype=float)
-    X = pd.concat([
-        pd.Series(1.0, index=d.index, name="const"),
-        d[[x_col] + extra_cols + FORECAST_TYPE_CONTROL_COLS].astype(float),
-        entity_dummies,
-        time_dummies,
-    ], axis=1)
-    X_mat = X.values
-    y_arr = y_binary.values
-    n, k = X_mat.shape
-
-    def neg_log_lik(beta):
-        z = X_mat @ beta
-        # numerically stable log(1+exp(z)) via logaddexp(0, z)
-        return -(y_arr * z - np.logaddexp(0.0, z)).sum()
-
-    def neg_log_lik_grad(beta):
-        z = X_mat @ beta
-        p = 1.0 / (1.0 + np.exp(-z))
-        return -(X_mat.T @ (y_arr - p))
-
-    from scipy.optimize import minimize
-    beta0 = np.zeros(k)
-    opt_result = minimize(neg_log_lik, beta0, jac=neg_log_lik_grad, method="BFGS")
-    if not opt_result.success:
-        print(f"    [!] WARNING (logit): optimizer did not report success "
-              f"({opt_result.message}) -- results may not be a genuine "
-              f"maximum-likelihood solution.")
-    beta_hat = opt_result.x
-
-    # Country-clustered sandwich covariance. The bread is the inverse
-    # observed information and the observation scores are x_i*(y_i-p_i).
-    z_fitted = X_mat @ beta_hat
-    p_fitted = 1.0 / (1.0 + np.exp(-z_fitted))
-    w = p_fitted * (1.0 - p_fitted)
-    hessian = X_mat.T @ (X_mat * w[:, None])
-    bread = np.linalg.pinv(hessian)
-    score_obs = X_mat * (y_arr - p_fitted)[:, None]
-    cov, n_clusters = _country_clustered_cov(
-        bread, score_obs, d[entity_col].to_numpy(), "logit"
-    )
-    se_all = np.sqrt(np.abs(np.diag(cov)))
-
-    def _coef_stats(col_name):
-        idx = list(X.columns).index(col_name)
-        b, s = beta_hat[idx], se_all[idx]
-        zstat = b / s if s > 0 else np.nan
-        pval = 2 * (1 - _stats.norm.cdf(abs(zstat))) if not np.isnan(zstat) else np.nan
-        return {"beta": b, "se": s, "z_stat": zstat, "p_value": pval}
-
-    main = _coef_stats(x_col)
-    extra = {col: _coef_stats(col) for col in extra_cols}
-
-    # McFadden's pseudo-R^2: 1 - (log-likelihood of the fitted model /
-    # log-likelihood of an intercept-only model predicting the sample
-    # mean for every observation).
-    ll_full = -opt_result.fun
-    p_bar = y_arr.mean()
-    ll_null = (y_arr * np.log(p_bar) + (1 - y_arr) * np.log(1 - p_bar)).sum()
-    pseudo_r2 = 1 - ll_full / ll_null if ll_null != 0 else np.nan
-
-    return {
-        **main, "extra": extra,
-        "pseudo_r2": pseudo_r2, "n_obs": n_obs,
-        "n_entities": len(entities), "n_periods": len(periods),
-        "n_clusters": n_clusters,
-    }
-
-
-def panel_probit_two_way_fe(df, y_col, x_col, entity_col="country", time_col="target_year",
-                             extra_cols=None):
-    """
-    Two-way fixed-effects PROBIT -- a robustness check alongside
-    panel_logit_two_way_fe() above, estimating the SAME P(y_col > 0 | X)
-    specification with the normal (instead of logistic) link function.
-    Same LSDV-style (dummy-variable) fixed effects as the logit version
-    -- and therefore the SAME incidental-parameters caveat applies here
-    too (see panel_logit_two_way_fe()'s own docstring): probit has no
-    conditional-MLE escape from that problem at all (that property is
-    specific to logit), so this comparison is honestly a check of
-    "does the functional-form choice (logistic vs. normal link) change
-    the substantive conclusions", not a check that resolves the
-    incidental-parameters issue either way.
-
-    Standard errors use a country-clustered sandwich covariance matrix,
-    matching Stata's ``vce(cluster country_id)``: the score contributions
-    are summed within country before forming the meat of the sandwich, and
-    the usual finite-sample cluster correction is applied. Thus inference
-    is robust to arbitrary heteroskedasticity and within-country dependence;
-    countries (clusters) are assumed independent of one another.
-    """
-    extra_cols = extra_cols or []
-    needed_cols = (
-        [y_col, x_col, entity_col, time_col]
-        + extra_cols + FORECAST_TYPE_CONTROL_COLS
-    )
-    d = df[needed_cols].dropna().copy()
-    n_obs = len(d)
-    entities = sorted(d[entity_col].unique())
-    periods = sorted(d[time_col].unique())
-
-    y_binary = (d[y_col] > 0).astype(float)
-    per_entity_variation = y_binary.groupby(d[entity_col]).nunique()
-    degenerate_entities = per_entity_variation[per_entity_variation < 2].index.tolist()
-    if degenerate_entities:
-        print(f"    [!] WARNING (probit): {degenerate_entities} have a "
-              f"constant (all-positive or all-negative) growth_surprise sign "
-              f"across every observation in this sample -- their own entity "
-              f"dummy is poorly identified in this unconditional (LSDV-style) "
-              f"probit. Coefficients/SEs below may be unstable; treat with "
-              f"extra caution.")
-
-    entity_dummies = pd.get_dummies(d[entity_col], prefix="ent", drop_first=True, dtype=float)
-    time_dummies = pd.get_dummies(d[time_col], prefix="t", drop_first=True, dtype=float)
-    X = pd.concat([
-        pd.Series(1.0, index=d.index, name="const"),
-        d[[x_col] + extra_cols + FORECAST_TYPE_CONTROL_COLS].astype(float),
-        entity_dummies,
-        time_dummies,
-    ], axis=1)
-    X_mat = X.values
-    y_arr = y_binary.values
-    n, k = X_mat.shape
-
-    # Numerical floor/ceiling on Phi(z) to avoid log(0)/division-by-
-    # zero for observations far out in the tails during optimization.
-    eps = 1e-10
-
-    def neg_log_lik(beta):
-        z = X_mat @ beta
-        Phi = np.clip(_stats.norm.cdf(z), eps, 1 - eps)
-        return -(y_arr * np.log(Phi) + (1 - y_arr) * np.log(1 - Phi)).sum()
-
-    def neg_log_lik_grad(beta):
-        z = X_mat @ beta
-        Phi = np.clip(_stats.norm.cdf(z), eps, 1 - eps)
-        phi = _stats.norm.pdf(z)
-        # d(LL)/dz = phi(z) * [y/Phi(z) - (1-y)/(1-Phi(z))]
-        grad_z = phi * (y_arr / Phi - (1 - y_arr) / (1 - Phi))
-        return -(X_mat.T @ grad_z)
-
-    from scipy.optimize import minimize
-    beta0 = np.zeros(k)
-    opt_result = minimize(neg_log_lik, beta0, jac=neg_log_lik_grad, method="BFGS")
-    if not opt_result.success:
-        print(f"    [!] WARNING (probit): optimizer did not report success "
-              f"({opt_result.message}) -- results may not be a genuine "
-              f"maximum-likelihood solution.")
-    beta_hat = opt_result.x
-
-    # Country-clustered sandwich covariance, corresponding to Stata's
-    # vce(cluster country_id). The bread is the inverse observed
-    # information for the probit likelihood. The meat is formed from
-    # country-level sums of the individual score vectors, allowing every
-    # observation within a country to be arbitrarily correlated.
-    z_fitted = X_mat @ beta_hat
-    Phi_fitted = np.clip(_stats.norm.cdf(z_fitted), eps, 1 - eps)
-    phi_fitted = _stats.norm.pdf(z_fitted)
-    inverse_mills_pos = phi_fitted / Phi_fitted
-    inverse_mills_neg = phi_fitted / (1 - Phi_fitted)
-    observed_info_weight = (
-        y_arr * inverse_mills_pos * (inverse_mills_pos + z_fitted)
-        + (1 - y_arr) * inverse_mills_neg * (inverse_mills_neg - z_fitted)
-    )
-    observed_info = X_mat.T @ (X_mat * observed_info_weight[:, None])
-    bread = np.linalg.pinv(observed_info)
-
-    score_scalar = phi_fitted * (
-        y_arr / Phi_fitted - (1 - y_arr) / (1 - Phi_fitted)
-    )
-    score_obs = X_mat * score_scalar[:, None]
-    cov, n_clusters = _country_clustered_cov(
-        bread, score_obs, d[entity_col].to_numpy(), "probit"
-    )
-    se_all = np.sqrt(np.abs(np.diag(cov)))
-
-    def _coef_stats(col_name):
-        idx = list(X.columns).index(col_name)
-        b, s = beta_hat[idx], se_all[idx]
-        zstat = b / s if s > 0 else np.nan
-        pval = 2 * (1 - _stats.norm.cdf(abs(zstat))) if not np.isnan(zstat) else np.nan
-        return {"beta": b, "se": s, "z_stat": zstat, "p_value": pval}
-
-    main = _coef_stats(x_col)
-    extra = {col: _coef_stats(col) for col in extra_cols}
-
-    ll_full = -opt_result.fun
-    p_bar = y_arr.mean()
-    ll_null = (y_arr * np.log(p_bar) + (1 - y_arr) * np.log(1 - p_bar)).sum()
-    pseudo_r2 = 1 - ll_full / ll_null if ll_null != 0 else np.nan
-
-    return {
-        **main, "extra": extra,
-        "pseudo_r2": pseudo_r2, "n_obs": n_obs,
         "n_entities": len(entities), "n_periods": len(periods),
         "n_clusters": n_clusters,
     }
@@ -1959,6 +1776,8 @@ def _standardize(series):
 def _active_control_specs():
     """Return (raw column, standardized column) for enabled controls."""
     specs = []
+    if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+        specs.append((EXTENDED_SUPPORT_CONTROL_RAW, EXTENDED_SUPPORT_CONTROL_STD))
     if INCLUDE_STATE_AID_CONTROL:
         specs.append((STATE_AID_CONTROL_RAW, STATE_AID_CONTROL_STD))
     if INCLUDE_TRADE_OPENNESS_CONTROL:
@@ -1973,7 +1792,7 @@ def _prepare_regression_controls(df, required_model_cols):
         return []
 
     raw_cols = [raw_col for raw_col, _ in specs]
-    sample_cols = list(dict.fromkeys(required_model_cols + raw_cols))
+    sample_cols = list(dict.fromkeys(required_model_cols + raw_cols + FORECAST_TYPE_CONTROL_COLS))
     complete_case = df[sample_cols].notna().all(axis=1)
     for raw_col, std_col in specs:
         df[std_col] = np.nan
@@ -1985,6 +1804,11 @@ def _prepare_regression_controls(df, required_model_cols):
 def _control_diagnostic_cols():
     """Raw inputs, timing fields, and standardized controls shown in data_regr."""
     cols = []
+    if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+        cols.extend([
+            "extended_support_source_year",
+            EXTENDED_SUPPORT_CONTROL_RAW, EXTENDED_SUPPORT_CONTROL_STD,
+        ])
     if INCLUDE_STATE_AID_CONTROL:
         cols.extend([
             "state_aid_m_eur", "state_aid_source_year",
@@ -2000,6 +1824,11 @@ def _control_diagnostic_cols():
 
 
 CONTROL_OUTPUT_SPECS = []
+if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+    CONTROL_OUTPUT_SPECS.append((
+        EXTENDED_SUPPORT_CONTROL_STD,
+        ["psi (std Extended support/GDP(t))", "SE(psi)", "p(psi)"],
+    ))
 if INCLUDE_STATE_AID_CONTROL:
     CONTROL_OUTPUT_SPECS.append((
         STATE_AID_CONTROL_STD,
@@ -2030,6 +1859,8 @@ def _write_control_results(ws, row_idx, next_col, result):
 
 
 control_equation_terms = []
+if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+    control_equation_terms.append("psi*std[Extended support/GDP(t)]")
 if INCLUDE_STATE_AID_CONTROL:
     control_equation_terms.append("phi*std[Aid(t)/GDP(t-1)]")
 if INCLUDE_TRADE_OPENNESS_CONTROL:
@@ -2040,6 +1871,8 @@ CONTROL_EQUATION_TERM = (
 )
 
 control_setting_parts = []
+if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+    control_setting_parts.append("standardized extended support/GDP(t), column E")
 if INCLUDE_STATE_AID_CONTROL:
     control_setting_parts.append("standardized Aid(t)/GDP(t-1)")
 if INCLUDE_TRADE_OPENNESS_CONTROL:
@@ -2048,8 +1881,7 @@ CONTROL_SETTING_NOTE = (
     "Enabled controls: " + " and ".join(control_setting_parts)
     + "; observations missing any enabled control are excluded."
     if control_setting_parts
-    else "Controls OFF: these are the baseline regressions without State Aid "
-         "or trade openness."
+    else "Controls OFF: no extended support, State Aid, or trade openness."
 )
 
 FORECAST_TYPE_EQUATION_TERM = (
@@ -2100,8 +1932,8 @@ summary_table_ame_results = {}
 
 
 regression_specs = [
-    ("Previous-year ICT investment share (data_ict_share_full)", merged_ict, "ict_share"),
-    ("Previous-year AI/ICT-related HS export share (data_hs_export_share_full)", merged_hs, "hs_export_share"),
+    ("Previous-year ICT investment / GDP (data_ict_share_full)", merged_ict, "ict_share_gdp"),
+    ("Previous-year AI/ICT-related HS exports / GDP (data_hs_export_share_full)", merged_hs, "hs_export_share_gdp"),
     ("Previous-year national vs. semiconductor index correlation (data_stock_corr_full)",
      merged_corr, "stock_semis_corr_annual"),
     ("Previous-year AI incoming investment share (data_ai_inv_share_full)",
@@ -2112,30 +1944,26 @@ ws_data_regr = wb.create_sheet("data_regr")
 data_regr_row = [1]  # mutable cursor (list so the helper can mutate it in place)
 
 
-def write_regression_data_block(regression_number, label, df_src, x_col, extra_cols=None):
+def write_regression_data_block(regression_number, label, df_src, x_col, model_extras=None, diagnostic_cols=None):
+    """Write the complete-case model sample and unstandardized diagnostic inputs.
+
+    Both LPM and CRE use the binary outcome shown here. CRE constructs the
+    country means/within deviations on this same sample inside its estimator.
     """
-    Writes the EXACT data panel_ols_two_way_fe() will run on for this
-    regression -- country, target_year, growth_surprise, the
-    explanatory column, and any extra regressor columns (shock dummy /
-    interaction terms) -- as one labelled block in the shared
-    "data_regr" sheet, in the SAME order the regressions themselves
-    run in, so each regression's output can be checked by hand against
-    its own exact input rows. extra_cols: list of column names (beyond
-    country/target_year/growth_surprise/x_col) already present in
-    df_src to include, e.g. ["shock_year_dummy", "interaction"].
-    """
-    extra_cols = extra_cols or []
+    model_extras = model_extras or []
+    diagnostic_cols = diagnostic_cols or []
+    required = list(dict.fromkeys(["country", "target_year", "growth_surprise", x_col]
+                                  + model_extras + FORECAST_TYPE_CONTROL_COLS))
     cols = ["country", "target_year"]
     if INCLUDE_FORECAST_TYPE_FIXED_EFFECTS:
-        # Show both the original forecast identifiers and the three actual
-        # regression terms so the saturated four-category control is fully
-        # auditable in the workbook's regression-data sheet.
         cols += ["vintage_round", "horizon"] + FORECAST_TYPE_CONTROL_COLS
     if "explanatory_source_year" in df_src.columns:
         cols.append("explanatory_source_year")
-    cols += ["growth_surprise", x_col] + extra_cols
+    cols += ["growth_surprise", "positive_growth_surprise", x_col] + model_extras + diagnostic_cols
     cols = list(dict.fromkeys(cols))
-    d = df_src[cols].dropna().copy()
+    d = df_src.dropna(subset=required).copy()
+    d["positive_growth_surprise"] = (d["growth_surprise"] > 0).astype(int)
+    d = d[cols]
 
     title_row = data_regr_row[0]
     ws_data_regr.cell(row=title_row, column=1,
@@ -2155,8 +1983,9 @@ def write_regression_data_block(regression_number, label, df_src, x_col, extra_c
 
 
 ws_data_regr.column_dimensions["A"].width = 45
-for col_letter in "BCDEFGHIJKLMNO":
-    ws_data_regr.column_dimensions[col_letter].width = 16
+from openpyxl.utils import get_column_letter
+for col_idx in range(2, 32):
+    ws_data_regr.column_dimensions[get_column_letter(col_idx)].width = 19
 chart_data_row = 30  # fixed early start row -- charts now come FIRST
 
 # --- Bar charts + interaction (line) plots, reproducing the HORIZONTAL
@@ -2184,11 +2013,11 @@ def _safe_share(x, n):
     return (x / n) if n else None
 
 
-ict_cluster_props, ict_yrs_props = all_props["Previous-year ICT investment share"]
+ict_cluster_props, ict_yrs_props = all_props["Previous-year ICT investment / GDP"]
 
 variable_chart_specs = [
-    ("Previous-year ICT investment share", "ICT/AI invest", "ICT/AI invest"),
-    ("Previous-year AI/ICT-related HS export share", "ICT/AI  export", "ICTAI  export"),
+    ("Previous-year ICT investment / GDP", "ICT/AI invest / GDP", "ICT/AI invest / GDP"),
+    ("Previous-year AI/ICT-related HS exports / GDP", "ICT/AI exports / GDP", "ICT/AI exports / GDP"),
     ("Previous-year national vs. semiconductor index correlation", "SOX correl", "SOX correl"),
     ("Previous-year AI incoming investment share", "AI equity inv", "AI equity inv"),
 ]
@@ -2197,10 +2026,10 @@ ws_summary.cell(row=chart_data_row, column=1,
                        "-- see the comment above row 28)").font = Font(bold=True, italic=True)
 
 # --- Chart 1 data: "full sample" comparison, all years vs. shock
-# years -- columns A-C, ONE row (full-sample share is identical across
-# variables, so ICT's own value represents it).
+# years -- columns A-C, ONE row, using the ICT/GDP sample as before.
+# Available country-years may differ across explanatory variables.
 full_row = chart_data_row + 2
-ws_summary.cell(row=full_row, column=1, value="Full sample")
+ws_summary.cell(row=full_row, column=1, value="Full sample (ICT/GDP)")
 ws_summary.cell(row=full_row, column=2, value="All years - full")
 ws_summary.cell(row=full_row, column=3, value="Shock years - full")
 full_data_row = full_row + 1
@@ -2218,7 +2047,7 @@ ws_summary.cell(row=full_data_row, column=1, value="Share positive surprises")
 # as an earlier, narrower version of this script did), per explicit
 # instruction; open and save the file once in Excel (or run the
 # mandatory recalc step) before relying on the charts looking right.
-ict_header_row = block_header_rows["Previous-year ICT investment share"]
+ict_header_row = block_header_rows["Previous-year ICT investment / GDP"]
 ict_data_row = ict_header_row + 1
 ws_summary.cell(row=full_data_row, column=2, value=f"=B{ict_data_row}")
 ws_summary.cell(row=full_data_row, column=3, value=f"=F{ict_data_row}")
@@ -2366,8 +2195,8 @@ chart_anchor_row = header_row_for_blocks + 5
 full_cats = Reference(ws_summary, min_col=2, max_col=3, min_row=full_row, max_row=full_row)
 full_vals = Reference(ws_summary, min_col=2, max_col=3, min_row=full_data_row, max_row=full_data_row)
 chart1 = build_bar_chart_horizontal(
-    "Share positive surprises: all years vs. shock years (full sample)",
-    full_cats, [(full_vals, "Full sample", "4472C4")],
+    "Share positive surprises: all years vs. shock years (ICT/GDP sample)",
+    full_cats, [(full_vals, "ICT/GDP sample", "4472C4")],
     "Share of positive surprises", "Period")
 ws_summary.add_chart(chart1, f"A{chart_anchor_row}")
 
@@ -2503,294 +2332,26 @@ for offset, line in enumerate(notes):
     cell.font = Font(bold=True, size=10) if offset == 0 else Font(italic=True, size=9)
 charts_end_row = notes_row + len(notes)
 
-# --- IMPORTANT INTERPRETATION NOTE, applying to ALL panel regressions
-# below (OLS, interaction, above-median-dummy alike): growth_surprise
-# is used here as a CONTINUOUS variable, with BOTH its positive and
-# negative observations included -- these are ordinary OLS
-# regressions on the full, unsplit surprise magnitude, not on a
-# positive/negative split. A positive beta therefore means X raises
-# the AVERAGE/EXPECTED SIZE of the surprise (E[growth_surprise|X]
-# shifts upward) -- it does NOT mean X makes a positive surprise MORE
-# LIKELY. That second, genuinely different question -- does X raise
-# the PROBABILITY that growth_surprise > 0 -- is what the "share
-# positive surprises" blocks above (and their D/F/G/H significance
-# markers) test via country-clustered differences in shares, and what
-# the CRE-PROBIT, LOGIT, and LPM regressions below test directly via a binary outcome.
-# These two kinds of results can legitimately diverge (e.g. a variable
-# can shift the average size of surprises without changing how often
-# they are positive, or vice versa, if a few large outliers dominate
-# the mean without moving the majority of observations across zero).
-reg_start_row = charts_end_row + 3  # charts now come first; regression tables follow
-ws_summary.cell(
-    row=reg_start_row, column=1,
-    value="NOTE: the regressions below use CONTINUOUS growth_surprise (both "
-          "positive and negative values) -- beta/gamma estimate whether X "
-          "raises the AVERAGE SIZE of the surprise, NOT whether X makes a "
-          "positive surprise more LIKELY (that is what the CRE-PROBIT, LOGIT, and "
-          "LPM models further below, and the 'share positive surprises' blocks above, "
-          "test instead). Every X is aligned strictly at t-1 relative to the "
-          "outcome year t; observations without that prior-year value are excluded. "
+# --- Binary outcome model specifications, shared by LPM and CRE.
+reg_start_row = charts_end_row + 3
+ws_summary.cell(row=reg_start_row, column=1,
+    value="Two binary-outcome panel models: LPM and Mundlak CRE probit. "
+          "Outcome is 1(growth_surprise > 0); each focal X is observed in t-1. "
           + CONTROL_SETTING_NOTE + FORECAST_TYPE_SETTING_NOTE
 ).font = Font(italic=True, size=9, color="800000")
-reg_start_row += 2
-ws_summary.cell(row=reg_start_row, column=1,
-    value="Panel regressions: growth_surprise(t) = const + country FE + "
-                       "time FE + beta*X(t-1)" + CONTROL_EQUATION_TERM
-                       + FORECAST_TYPE_EQUATION_TERM).font = Font(
-    bold=True, size=12)
-ws_summary.cell(
-    row=reg_start_row + 1, column=1,
-    value="(two-way fixed effects, OLS via dummy variables; standard errors "
-          "clustered by country)"
-).font = Font(italic=True, size=9)
-
-reg_header_row = reg_start_row + 3
-reg_headers = (["Explanatory variable", "beta", "SE", "t-stat", "p-value"]
-               + CONTROL_HEADERS
-               + ["R-squared", "N (obs)", "N (countries)", "N (years)"])
-for col_idx, h in enumerate(reg_headers, start=1):
-    ws_summary.cell(row=reg_header_row, column=col_idx, value=h).font = bold
-
-for offset, (label, df_src, x_col) in enumerate(regression_specs):
-    df_src = df_src.copy()
-    df_src["growth_surprise"] = (df_src["realized_growth_annual_pct"]
-                                  - df_src["forecast_growth_annual_pct"])
-    # X is standardized (z-score) before entering the regression, per
-    # explicit instruction -- a new column, NOT overwriting x_col
-    # itself, so the raw value is still available (and still shown,
-    # via extra_cols below) in the data_regr sheet for verification.
-    x_col_std = x_col + "_std"
-    df_src[x_col_std] = _standardize(df_src[x_col])
-    control_cols = _prepare_regression_controls(
-        df_src, ["growth_surprise", x_col_std])
-    result = panel_ols_two_way_fe(
-        df_src, "growth_surprise", x_col_std, extra_cols=control_cols)
-    write_regression_data_block(
-        1, label, df_src, x_col_std,
-        extra_cols=[x_col] + _control_diagnostic_cols())
-
-    row_idx = reg_header_row + 1 + offset
-    ws_summary.cell(row=row_idx, column=1, value=label)
-    ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
-    ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
-    ws_summary.cell(row=row_idx, column=4, value=round(result["t_stat"], 3))
-    ws_summary.cell(row=row_idx, column=5, value=round(result["p_value"], 4))
-    next_col = _write_control_results(ws_summary, row_idx, 6, result)
-    ws_summary.cell(row=row_idx, column=next_col, value=round(result["r_squared"], 4))
-    ws_summary.cell(row=row_idx, column=next_col + 1, value=result["n_obs"])
-    ws_summary.cell(row=row_idx, column=next_col + 2, value=result["n_entities"])
-    ws_summary.cell(row=row_idx, column=next_col + 3, value=result["n_periods"])
-    print(f"  Panel regression ({label}): beta={result['beta']:.4f}, "
-          f"p={result['p_value']:.4f}, N={result['n_obs']}")
-
-# Widths for B-H (shared with the "full sample"/"below"/"above" summary
-# blocks above, incl. their significance-star suffixes like "full
-# sample ***") kept wide enough for BOTH uses -- this section used to
-# set B-H narrower again (as low as 10), overriding the wider setting
-# applied earlier and effectively hiding the star suffixes in Excel
-# (text overflowing into an adjacent non-empty cell gets visually
-# truncated, not shown). Column I (only used by the regression table,
-# not the summary blocks) can stay narrower.
 for col_letter in "BCDEFGHIJKLMNO":
     ws_summary.column_dimensions[col_letter].width = 18
-
-# --- Interaction regression: growth_surprise = const + country FE +
-# time FE + beta*X + gamma*(X * shock_year_dummy) -- run on the FULL
-# sample (NOT restricted to shock years only), with shock_year_dummy=1
-# for target_year in the user-selected SHOCK_YEARS and 0 otherwise. This
-# estimates whether the SLOPE of X on growth_surprise is genuinely
-# DIFFERENT during shock years specifically (gamma), on top of the
-# already-controlled-for country and year fixed effects -- a more
-# direct test of "does ICT/export/correlation matter MORE during
-# shocks" than comparing two separately-run regressions on different
-# sub-samples (the shock-years-only table this replaces), since gamma
-# here is estimated jointly with beta on the full, larger sample.
 SHOCK_YEARS_SET = set(SHOCK_YEARS)
-
-interaction_specs = [
-    ("Previous-year ICT investment share (data_ict_share_full)", merged_ict, "ict_share"),
-    ("Previous-year AI/ICT-related HS export share (data_hs_export_share_full)", merged_hs, "hs_export_share"),
-    ("Previous-year national vs. semiconductor index correlation (data_stock_corr_full)",
-     merged_corr, "stock_semis_corr_annual"),
-    ("Previous-year AI incoming investment share (data_ai_inv_share_full)",
-     merged_ai_inv, "ai_inv_share"),
-]
-
-reg2_start_row = reg_header_row + len(regression_specs) + 3
-ws_summary.cell(
-    row=reg2_start_row, column=1,
-    value="Panel regressions WITH SHOCK-YEAR INTERACTION: growth_surprise = const + "
-          "country FE + time FE + beta*X + gamma*(X*shock_year_dummy)"
-          + CONTROL_EQUATION_TERM + FORECAST_TYPE_EQUATION_TERM
-).font = Font(bold=True, size=12)
-ws_summary.cell(
-    row=reg2_start_row + 1, column=1,
-    value=f"(full sample; shock_year_dummy=1 for target_year in {SHOCK_YEARS_LABEL} -- gamma "
-          "estimates X's ADDITIONAL effect specifically during shock years, on top of "
-          "beta's baseline effect)"
-).font = Font(italic=True, size=9)
-
-reg2_header_row = reg2_start_row + 3
-reg2_headers = (["Explanatory variable", "beta (X)", "SE(beta)", "p(beta)",
-                 "gamma (X*shock)", "SE(gamma)", "p(gamma)"]
-                + CONTROL_HEADERS + ["R-squared", "N (obs)"])
-for col_idx, h in enumerate(reg2_headers, start=1):
-    ws_summary.cell(row=reg2_header_row, column=col_idx, value=h).font = bold
-
-for offset, (label, df_src, x_col) in enumerate(interaction_specs):
-    df_src = df_src.copy()
-    df_src["growth_surprise"] = (df_src["realized_growth_annual_pct"]
-                                  - df_src["forecast_growth_annual_pct"])
-    # X standardized (z-score) BEFORE building the interaction term, so
-    # "interaction" is standardized_X * shock_dummy, not raw_X *
-    # shock_dummy -- the interaction term itself is a product with a
-    # 0/1 dummy, so it is NOT separately standardized (per explicit
-    # instruction: dummies/derived product terms stay as-is).
-    x_col_std = x_col + "_std"
-    df_src[x_col_std] = _standardize(df_src[x_col])
-    df_src["shock_year_dummy"] = df_src["target_year"].isin(SHOCK_YEARS_SET).astype(float)
-    df_src["interaction"] = df_src[x_col_std] * df_src["shock_year_dummy"]
-    control_cols = _prepare_regression_controls(
-        df_src, ["growth_surprise", x_col_std, "interaction"])
-    result = panel_ols_two_way_fe(
-        df_src, "growth_surprise", x_col_std,
-        extra_cols=["interaction"] + control_cols)
-    gamma = result["extra"]["interaction"]
-    write_regression_data_block(2, label, df_src, x_col_std,
-                                 extra_cols=[x_col, "shock_year_dummy", "interaction",
-                                             ] + _control_diagnostic_cols())
-
-    row_idx = reg2_header_row + 1 + offset
-    ws_summary.cell(row=row_idx, column=1, value=label)
-    ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
-    ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
-    ws_summary.cell(row=row_idx, column=4, value=round(result["p_value"], 4))
-    ws_summary.cell(row=row_idx, column=5, value=round(gamma["beta"], 4))
-    ws_summary.cell(row=row_idx, column=6, value=round(gamma["se"], 4))
-    ws_summary.cell(row=row_idx, column=7, value=round(gamma["p_value"], 4))
-    next_col = _write_control_results(ws_summary, row_idx, 8, result)
-    ws_summary.cell(row=row_idx, column=next_col, value=round(result["r_squared"], 4))
-    ws_summary.cell(row=row_idx, column=next_col + 1, value=result["n_obs"])
-    print(f"  Interaction regression ({label}): beta={result['beta']:.4f} "
-          f"(p={result['p_value']:.4f}), gamma={gamma['beta']:.4f} (p={gamma['p_value']:.4f}), "
-          f"N={result['n_obs']}")
-
-# --- THIRD regression table: same interaction specification, but with
-# X replaced by the above-median-value transform of previous-year X:
-# X(t-1) where that value exceeds the variable's overall median, and 0
-# otherwise. It therefore directly
-# tests the SAME "above/below median" classification already shown
-# throughout the summary blocks above, via a regression instead of a
-# simple proportion comparison. gamma here estimates the ADDITIONAL
-# effect of being ABOVE MEDIAN specifically during shock years, on top
-# of beta's baseline above-median effect.
+interaction_specs = list(regression_specs)
 above_median_specs = [
-    ("Previous-year ICT investment share, ABOVE MEDIAN value (data_ict_share_full)", merged_ict, "ict_share"),
-    ("Previous-year AI/ICT-related HS export share, ABOVE MEDIAN value (data_hs_export_share_full)",
-     merged_hs, "hs_export_share"),
+    ("Previous-year ICT investment / GDP, ABOVE MEDIAN value (data_ict_share_full)", merged_ict, "ict_share_gdp"),
+    ("Previous-year AI/ICT-related HS exports / GDP, ABOVE MEDIAN value (data_hs_export_share_full)",
+     merged_hs, "hs_export_share_gdp"),
     ("Previous-year national vs. semiconductor index correlation, ABOVE MEDIAN value "
      "(data_stock_corr_full)", merged_corr, "stock_semis_corr_annual"),
     ("Previous-year AI incoming investment share, ABOVE MEDIAN value (data_ai_inv_share_full)",
      merged_ai_inv, "ai_inv_share"),
 ]
-
-reg3_start_row = reg2_header_row + len(interaction_specs) + 3
-ws_summary.cell(
-    row=reg3_start_row, column=1,
-    value="Panel regressions WITH ABOVE-MEDIAN VARIABLE AND SHOCK-YEAR INTERACTION: "
-          "growth_surprise = const + country FE + time FE + beta*AboveMedian + "
-          "gamma*(AboveMedian*shock_year_dummy)" + CONTROL_EQUATION_TERM
-          + FORECAST_TYPE_EQUATION_TERM
-).font = Font(bold=True, size=12)
-ws_summary.cell(
-    row=reg3_start_row + 1, column=1,
-    value="(full sample; AboveMedian is NOT a binary dummy -- it takes X's own "
-          "CONTINUOUS value for observations above that variable's overall median, and "
-          "0 otherwise, so beta captures the marginal effect of X's own MAGNITUDE "
-          "specifically among above-median observations, not merely a level shift from "
-          "crossing the median threshold; gamma estimates the ADDITIONAL effect of that "
-          "same above-median magnitude specifically during shock years, on top of beta's "
-          "baseline above-median effect)"
-).font = Font(italic=True, size=9)
-
-reg3_header_row = reg3_start_row + 3
-reg3_headers = (["Explanatory variable", "beta (AboveMedian)", "SE(beta)", "p(beta)",
-                 "gamma (AboveMedian*shock)", "SE(gamma)", "p(gamma)"]
-                + CONTROL_HEADERS + ["R-squared", "N (obs)"])
-for col_idx, h in enumerate(reg3_headers, start=1):
-    ws_summary.cell(row=reg3_header_row, column=col_idx, value=h).font = bold
-
-for offset, (label, df_src, x_col) in enumerate(above_median_specs):
-    df_src = df_src.copy()
-    df_src["growth_surprise"] = (df_src["realized_growth_annual_pct"]
-                                  - df_src["forecast_growth_annual_pct"])
-# Median computed on the SAME (full-sample) previous-year X data this regression
-    # runs on, matching how write_clustered_time_chart() computes its
-    # own median for the summary blocks above (dropna first, so a
-    # missing X doesn't skew the threshold).
-    median_val = df_src[x_col].dropna().median()
-    # BUG FIX, found via the data_regr sheet cross-check below: a plain
-    # "(df_src[x_col] > median_val)" comparison silently evaluates to
-    # False (not NaN) when x_col itself is NaN in pandas -- meaning a
-    # country-year with genuinely MISSING X was being mis-classified
-    # as "below median" (0) instead of excluded from the regression
-    # entirely, inflating N by exactly the count of missing X rows (4
-    # extra rows for ICT, confirmed: reported N=488 vs. the true
-    # complete-case N=484 once this is fixed). np.where here explicitly
-    # preserves NaN so panel_ols_two_way_fe()'s own dropna() correctly
-    # excludes these rows, matching every other regression in this
-    # script.
-    #
-    # CONTINUOUS version, per explicit instruction: "above_median_raw" here
-    # is NOT the binary 0/1 dummy anymore -- it takes X's own
-    # CONTINUOUS value for observations above the median, and 0
-    # otherwise (a "kinked"/censored-at-the-median variable), so beta_3
-    # now captures the marginal effect of X's own MAGNITUDE specifically
-    # among above-median observations, rather than just the level shift
-    # from crossing the median threshold. The variable/column name
-    # "above_median" is kept unchanged (models 3/6's table row/column
-    # labelling and write_regression_data_block()'s column list both
-    # reference this exact name) -- only its CONTENT changed.
-    df_src["above_median_raw"] = np.where(
-        df_src[x_col].isna(), np.nan,
-        np.where(df_src[x_col] > median_val, df_src[x_col], 0.0))
-    # AboveMedian is standardized (z-score) AFTER being built (it's a
-    # derived variable -- X's value where above the median, else 0 --
-    # not X itself), per explicit instruction; the median threshold
-    # above stays computed on the RAW X (a monotonic transform doesn't
-    # change which observations fall above/below it). "above_x_shock"
-    # is then built from the STANDARDIZED above_median, matching how
-    # interaction_specs' own "interaction" is built from standardized
-    # X above -- the dummy/product term itself is not separately
-    # standardized.
-    df_src["above_median"] = _standardize(df_src["above_median_raw"])
-    df_src["shock_year_dummy"] = df_src["target_year"].isin(SHOCK_YEARS_SET).astype(float)
-    df_src["above_x_shock"] = df_src["above_median"] * df_src["shock_year_dummy"]
-    control_cols = _prepare_regression_controls(
-        df_src, ["growth_surprise", "above_median", "above_x_shock"])
-    result = panel_ols_two_way_fe(
-        df_src, "growth_surprise", "above_median",
-        extra_cols=["above_x_shock"] + control_cols)
-    gamma = result["extra"]["above_x_shock"]
-    write_regression_data_block(3, label, df_src, "above_median",
-                                 extra_cols=[x_col, "above_median_raw",
-                                             "shock_year_dummy", "above_x_shock",
-                                             ] + _control_diagnostic_cols())
-
-    row_idx = reg3_header_row + 1 + offset
-    ws_summary.cell(row=row_idx, column=1, value=label)
-    ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
-    ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
-    ws_summary.cell(row=row_idx, column=4, value=round(result["p_value"], 4))
-    ws_summary.cell(row=row_idx, column=5, value=round(gamma["beta"], 4))
-    ws_summary.cell(row=row_idx, column=6, value=round(gamma["se"], 4))
-    ws_summary.cell(row=row_idx, column=7, value=round(gamma["p_value"], 4))
-    next_col = _write_control_results(ws_summary, row_idx, 8, result)
-    ws_summary.cell(row=row_idx, column=next_col, value=round(result["r_squared"], 4))
-    ws_summary.cell(row=row_idx, column=next_col + 1, value=result["n_obs"])
-    print(f"  Above-median interaction regression ({label}): beta={result['beta']:.4f} "
-          f"(p={result['p_value']:.4f}), gamma={gamma['beta']:.4f} (p={gamma['p_value']:.4f}), "
-          f"N={result['n_obs']}, median={median_val:.4f}")
 
 
 # --- Correlated-random-effects (Mundlak) PROBIT versions of all three
@@ -2798,7 +2359,7 @@ for offset, (label, df_src, x_col) in enumerate(above_median_specs):
 # country heterogeneity and the time-varying exposures/controls; a country
 # random intercept is integrated out by Gauss-Hermite quadrature. The
 # coefficients of interest are beta_w and, where present, gamma_w.
-probit_primary_start_row = reg3_header_row + len(above_median_specs) + 3
+probit_primary_start_row = reg_start_row + 2
 ws_summary.cell(
     row=probit_primary_start_row, column=1,
     value="CORRELATED RANDOM-EFFECTS PROBIT (Mundlak): "
@@ -2844,6 +2405,8 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
             + ["Pseudo R-sq", "N (obs)", "SD(country random effect)"])
     for col_idx, h in enumerate(probit_primary_headers, start=1):
         ws_summary.cell(row=probit_primary_header_row, column=col_idx, value=h).font = bold
+        if col_idx > 13:
+            ws_summary.column_dimensions[get_column_letter(col_idx)].width = 20
 
     for offset, (label, df_src, x_col) in enumerate(specs):
         df_src = df_src.copy()
@@ -2859,6 +2422,10 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
             result = panel_cre_probit(
                 df_src, "growth_surprise", x_col_std,
                 extra_cols=control_cols)
+            n_audit = write_regression_data_block(
+                4, label, df_src, x_col_std, model_extras=control_cols,
+                diagnostic_cols=[x_col] + _control_diagnostic_cols())
+            assert n_audit == result["n_obs"]
             ws_summary.cell(row=row_idx, column=1, value=label)
             ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
             ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
@@ -2893,6 +2460,10 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
             result = panel_cre_probit(
                 df_src, "growth_surprise", x_col_std,
                 extra_cols=["interaction"] + control_cols)
+            n_audit = write_regression_data_block(
+                5, label, df_src, x_col_std, model_extras=["interaction"] + control_cols,
+                diagnostic_cols=[x_col, "shock_year_dummy"] + _control_diagnostic_cols())
+            assert n_audit == result["n_obs"]
             gamma = result["extra"]["interaction"]
             ws_summary.cell(row=row_idx, column=1, value=label)
             ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
@@ -2930,10 +2501,8 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
                     gamma["ame"]["effect"], gamma["ame"]["p_value"])
         else:  # above_x_shock
             median_val = df_src[x_col].dropna().median()
-            # CONTINUOUS version, matching the OLS specification (model
-            # 6) above exactly: X's own value where above median, 0
-            # otherwise -- not the binary 0/1 dummy. Standardized
-            # AFTER being built, same reasoning as the OLS version.
+            # Above-median magnitude, matching LPM model (3): X's own
+            # value above the median, zero otherwise, standardized after construction.
             df_src["above_median_raw"] = np.where(
                 df_src[x_col].isna(), np.nan,
                 np.where(df_src[x_col] > median_val, df_src[x_col], 0.0))
@@ -2945,6 +2514,10 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
             result = panel_cre_probit(
                 df_src, "growth_surprise", "above_median",
                 extra_cols=["above_x_shock"] + control_cols)
+            n_audit = write_regression_data_block(
+                6, label, df_src, "above_median", model_extras=["above_x_shock"] + control_cols,
+                diagnostic_cols=[x_col, "above_median_raw", "shock_year_dummy"] + _control_diagnostic_cols())
+            assert n_audit == result["n_obs"]
             gamma = result["extra"]["above_x_shock"]
             ws_summary.cell(row=row_idx, column=1, value=label)
             ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
@@ -2985,7 +2558,7 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
 
 # Estimate the LPM specifications once here so their coefficients are
 # available to the compact table below. The cached results are written as
-# detailed tables after the logit output near the bottom of the sheet.
+# detailed tables below the compact summary.
 lpm_spec_groups = [
     ("Plain X", regression_specs, None),
     ("X + shock-year interaction", interaction_specs, "interaction"),
@@ -3044,6 +2617,15 @@ for group_label, specs, interaction_col_name in lpm_spec_groups:
         result = panel_lpm_two_way_fe(
             df_model, "growth_surprise", focal_col,
             extra_cols=extra_model_cols)
+        audit_diagnostics = [x_col] + _control_diagnostic_cols()
+        if interaction_col_name is not None:
+            audit_diagnostics.append("shock_year_dummy")
+        if interaction_col_name == "above_x_shock":
+            audit_diagnostics.append("above_median_raw")
+        n_audit = write_regression_data_block(
+            summary_model_number, label, df_model, focal_col,
+            model_extras=extra_model_cols, diagnostic_cols=audit_diagnostics)
+        assert n_audit == result["n_obs"]
         selected_stats = (
             result if summary_stat_col == focal_col
             else result["extra"][summary_stat_col])
@@ -3063,7 +2645,7 @@ for group_label, specs, interaction_col_name in lpm_spec_groups:
             "median_val": median_val,
         })
 
-# --- Academic-style summary table, below ALL regression output above:
+# --- Academic-style summary table, below the CRE output:
 # rows = the 4 explanatory variables. Columns B:G show the six requested
 # coefficients and columns H:M show the corresponding average marginal
 # effects. Models (1)-(3) are LPM; models (4)-(6) are CRE probit.
@@ -3161,9 +2743,9 @@ ws_summary.cell(row=subheader_row, column=1).border = bottom_border
 # stock_corr/ai_inv, unchanged, everywhere else in this script; only
 # THIS table's display order/names differ).
 table_display_names = [
-    ("Previous-year ICT investment share", "ICT/AI-related investment"),
+    ("Previous-year ICT investment / GDP", "ICT/AI-related investment / GDP"),
     ("Previous-year AI incoming investment share", "Equity investments in AI"),
-    ("Previous-year AI/ICT-related HS export share", "ICT/AI-related export"),
+    ("Previous-year AI/ICT-related HS exports / GDP", "ICT/AI-related exports / GDP"),
     ("Previous-year national vs. semiconductor index correlation", "Correlation semiconductor index"),
 ]
 data_first_row = subheader_row + 2
@@ -3236,35 +2818,35 @@ note_lines = [
     "     CRE-probit AME standard errors and p-values use the delta method with the same "
     "country-clustered covariance matrix. For interaction models, the displayed AME is "
     "the average partial effect of the reported within interaction regressor.",
-    "Standard errors in every OLS, LPM, CRE-probit, and logit regression are COUNTRY-CLUSTERED "
+    "Standard errors in every LPM and CRE-probit regression are COUNTRY-CLUSTERED "
     "sandwich standard errors, equivalent to Stata's vce(cluster country_id).",
     "     This allows arbitrary heteroskedasticity and dependence among observations "
     "within the same country; inference assumes independence across countries. The "
-    "same finite-sample cluster correction is used for all four estimators.",
-    "     OLS and LPM p-values use a t distribution with number-of-countries minus one degrees "
-    "of freedom; CRE probit and logit report cluster-robust z tests.",
+    "same finite-sample cluster correction is used for both model families.",
+    "     LPM p-values use a t distribution with number-of-countries minus one degrees "
+    "of freedom; CRE probit reports cluster-robust z tests.",
     "Timing: each focal explanatory variable X is the country's observed value in t-1 "
     "for an outcome in year t; missing t-1 values are excluded from the relevant "
     "chart, test, and regression.",
     "     AboveMedian_raw is constructed from that same t-1 explanatory value, and "
     "shock interactions multiply the lagged exposure by the outcome-year shock dummy. "
     + CONTROL_SETTING_NOTE + FORECAST_TYPE_SETTING_NOTE
-    + " Control coefficients phi and theta are never included in the compact "
+    + " Control coefficients psi, phi and theta are not included in the compact "
       "Regression results table.",
     # Explanatory note on standardization, per explicit instruction --
     # split across several lines, same wrapping reasoning as the notes
     # above.
     "Explanatory variables are STANDARDIZED (z-score), the dependent variable is NOT: "
-    "continuous growth_surprise remains in its original units in OLS, while LPM, CRE probit, "
-    "and logit use the unstandardized indicator 1(growth_surprise > 0); X and AboveMedian are each",
+    "both LPM and CRE probit use the unstandardized binary indicator 1(growth_surprise > 0); "
+    "X and AboveMedian are each",
     "     standardized before entering the regression (mean 0, SD 1) -- but "
     "shock_year_dummy and the interaction terms themselves (X*shock_year_dummy, "
     "AboveMedian*shock_year_dummy) are NOT separately standardized, since they are",
     "     dummy/product terms, not the continuous explanatory variables the "
     "standardization was requested for. Each enabled control is standardized over "
     "the exact complete-case sample used by that regression.",
-    "     The detailed tables report phi, SE(phi), and p(phi) for State Aid and "
-    "theta, SE(theta), and p(theta) for previous-year trade openness when enabled.",
+    "     The detailed tables report psi, SE(psi), and p(psi) for extended support, "
+    "phi for State Aid and theta for previous-year trade openness when enabled.",
     "For LPM (models 1-3): beta, or gamma for an interaction term, is the change in "
     "the probability of a positive surprise associated with a one-unit increase in its "
     "reported regressor; multiply the coefficient by 100 for percentage points.",
@@ -3294,131 +2876,11 @@ for r in range(summary_table_start_row, table_last_row + 1):
     for c in range(1, 14):
         ws_summary.cell(row=r, column=c).fill = white_fill
 
-# --- LOGIT robustness check, below the compact regression-results table
-# in the same table format as the other detailed regression blocks.
-# It estimates analogous binary-response specifications with a logistic link
-# and country/time dummy fixed effects. It is a link-function robustness check,
-# but it does not reproduce the CRE random-intercept/Mundlak structure above.
-logit_robustness_start_row = table_last_row + 3
-ws_summary.cell(
-    row=logit_robustness_start_row, column=1,
-    value="LOGIT robustness check: analogous three binary-outcome specifications, "
-          "estimated with a logistic link and country/time dummy fixed effects"
-).font = Font(bold=True, size=12)
-ws_summary.cell(
-    row=logit_robustness_start_row + 1, column=1,
-    value="(supplementary LSDV-style dummy-variable logit, NOT a CRE logit and NOT conditional/"
-          "fixed-effects logit -- does not fully solve the incidental parameters "
-          "problem despite logit's theoretical advantage over probit in the "
-          "CONDITIONAL case; see panel_logit_two_way_fe()'s docstring)"
-).font = Font(italic=True, size=9)
-
-logit_robustness_spec_groups = [
-    ("Plain X", regression_specs, None),
-    ("X + shock-year interaction", interaction_specs, "interaction"),
-    ("Above-median value + interaction", above_median_specs, "above_x_shock"),
-]
-
-logit_robustness_current_row = logit_robustness_start_row + 3
-for group_label, specs, interaction_col_name in logit_robustness_spec_groups:
-    ws_summary.cell(row=logit_robustness_current_row, column=1, value=group_label).font = Font(
-        bold=True, size=10, italic=True)
-    logit_robustness_header_row = logit_robustness_current_row + 1
-    if interaction_col_name is None:
-        logit_robustness_headers = (
-            ["Explanatory variable", "beta (X)", "SE(beta)", "z(beta)", "p(beta)"]
-            + CONTROL_HEADERS + ["Pseudo R-sq", "N (obs)"])
-    else:
-        logit_robustness_headers = (
-            ["Explanatory variable", "beta (X)", "SE(beta)", "p(beta)",
-             f"gamma ({interaction_col_name})", "SE(gamma)", "p(gamma)"]
-            + CONTROL_HEADERS + ["Pseudo R-sq", "N (obs)"])
-    for col_idx, h in enumerate(logit_robustness_headers, start=1):
-        ws_summary.cell(row=logit_robustness_header_row, column=col_idx, value=h).font = bold
-
-    for offset, (label, df_src, x_col) in enumerate(specs):
-        df_src = df_src.copy()
-        df_src["growth_surprise"] = (df_src["realized_growth_annual_pct"]
-                                      - df_src["forecast_growth_annual_pct"])
-        row_idx = logit_robustness_header_row + 1 + offset
-
-        if interaction_col_name is None:
-            x_col_std = x_col + "_std"
-            df_src[x_col_std] = _standardize(df_src[x_col])
-            control_cols = _prepare_regression_controls(
-                df_src, ["growth_surprise", x_col_std])
-            result = panel_logit_two_way_fe(
-                df_src, "growth_surprise", x_col_std,
-                extra_cols=control_cols)
-            ws_summary.cell(row=row_idx, column=1, value=label)
-            ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
-            ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
-            ws_summary.cell(row=row_idx, column=4, value=round(result["z_stat"], 3))
-            ws_summary.cell(row=row_idx, column=5, value=round(result["p_value"], 4))
-            next_col = _write_control_results(ws_summary, row_idx, 6, result)
-            ws_summary.cell(row=row_idx, column=next_col, value=round(result["pseudo_r2"], 4))
-            ws_summary.cell(row=row_idx, column=next_col + 1, value=result["n_obs"])
-            print(f"  Logit ({group_label}, {label}): beta={result['beta']:.4f} "
-                  f"(p={result['p_value']:.4f}), N={result['n_obs']}")
-        elif interaction_col_name == "interaction":
-            x_col_std = x_col + "_std"
-            df_src[x_col_std] = _standardize(df_src[x_col])
-            df_src["shock_year_dummy"] = df_src["target_year"].isin(SHOCK_YEARS_SET).astype(float)
-            df_src["interaction"] = df_src[x_col_std] * df_src["shock_year_dummy"]
-            control_cols = _prepare_regression_controls(
-                df_src, ["growth_surprise", x_col_std, "interaction"])
-            result = panel_logit_two_way_fe(
-                df_src, "growth_surprise", x_col_std,
-                extra_cols=["interaction"] + control_cols)
-            gamma = result["extra"]["interaction"]
-            ws_summary.cell(row=row_idx, column=1, value=label)
-            ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
-            ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
-            ws_summary.cell(row=row_idx, column=4, value=round(result["p_value"], 4))
-            ws_summary.cell(row=row_idx, column=5, value=round(gamma["beta"], 4))
-            ws_summary.cell(row=row_idx, column=6, value=round(gamma["se"], 4))
-            ws_summary.cell(row=row_idx, column=7, value=round(gamma["p_value"], 4))
-            next_col = _write_control_results(ws_summary, row_idx, 8, result)
-            ws_summary.cell(row=row_idx, column=next_col, value=round(result["pseudo_r2"], 4))
-            ws_summary.cell(row=row_idx, column=next_col + 1, value=result["n_obs"])
-            print(f"  Logit ({group_label}, {label}): beta={result['beta']:.4f} "
-                  f"(p={result['p_value']:.4f}), gamma={gamma['beta']:.4f} "
-                  f"(p={gamma['p_value']:.4f}), N={result['n_obs']}")
-        else:  # above_x_shock
-            median_val = df_src[x_col].dropna().median()
-            df_src["above_median_raw"] = np.where(
-                df_src[x_col].isna(), np.nan,
-                np.where(df_src[x_col] > median_val, df_src[x_col], 0.0))
-            df_src["above_median"] = _standardize(df_src["above_median_raw"])
-            df_src["shock_year_dummy"] = df_src["target_year"].isin(SHOCK_YEARS_SET).astype(float)
-            df_src["above_x_shock"] = df_src["above_median"] * df_src["shock_year_dummy"]
-            control_cols = _prepare_regression_controls(
-                df_src, ["growth_surprise", "above_median", "above_x_shock"])
-            result = panel_logit_two_way_fe(
-                df_src, "growth_surprise", "above_median",
-                extra_cols=["above_x_shock"] + control_cols)
-            gamma = result["extra"]["above_x_shock"]
-            ws_summary.cell(row=row_idx, column=1, value=label)
-            ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
-            ws_summary.cell(row=row_idx, column=3, value=round(result["se"], 4))
-            ws_summary.cell(row=row_idx, column=4, value=round(result["p_value"], 4))
-            ws_summary.cell(row=row_idx, column=5, value=round(gamma["beta"], 4))
-            ws_summary.cell(row=row_idx, column=6, value=round(gamma["se"], 4))
-            ws_summary.cell(row=row_idx, column=7, value=round(gamma["p_value"], 4))
-            next_col = _write_control_results(ws_summary, row_idx, 8, result)
-            ws_summary.cell(row=row_idx, column=next_col, value=round(result["pseudo_r2"], 4))
-            ws_summary.cell(row=row_idx, column=next_col + 1, value=result["n_obs"])
-            print(f"  Logit ({group_label}, {label}): beta={result['beta']:.4f} "
-                  f"(p={result['p_value']:.4f}), gamma={gamma['beta']:.4f} "
-                  f"(p={gamma['p_value']:.4f}), N={result['n_obs']}, median={median_val:.4f}")
-
-    logit_robustness_current_row = logit_robustness_header_row + len(specs) + 3
-
-# --- LPM versions of all three binary-outcome specifications, written below
-# the logit output. These use OLS with country and time dummy fixed effects.
+# --- Detailed LPM versions of all three binary-outcome specifications,
+# written below the compact table. Least squares with country/year fixed effects.
 # Coefficients are changes in probability units; e.g. 0.05 equals 5 percentage
 # points. Inference uses country-clustered t tests with G-1 degrees of freedom.
-lpm_start_row = logit_robustness_current_row + 2
+lpm_start_row = table_last_row + 3
 ws_summary.cell(
     row=lpm_start_row, column=1,
     value="LINEAR PROBABILITY MODEL (LPM): analogous binary-outcome specifications "
@@ -3504,8 +2966,8 @@ summary_idx = wb.sheetnames.index("summary")
 data_regr_idx = wb.sheetnames.index("data_regr")
 wb.move_sheet("data_regr", offset=(summary_idx + 1) - data_regr_idx)
 
-wb.save("ict_growth_surprise_scatter.xlsx")
-print("Saved ict_growth_surprise_scatter.xlsx")
+wb.save(OUTPUT_FILE)
+print(f"Saved {OUTPUT_FILE}")
 
 
 # --- MANDATORY recalculation step ---
@@ -3525,7 +2987,7 @@ import subprocess
 recalc_script = "/mnt/skills/public/xlsx/scripts/recalc.py"
 try:
     result = subprocess.run(
-        ["python3", recalc_script, "ict_growth_surprise_scatter.xlsx"],
+        ["python3", recalc_script, str(OUTPUT_FILE)],
         capture_output=True, text=True, timeout=60,
     )
     print(result.stdout)
@@ -3535,7 +2997,7 @@ except (FileNotFoundError, RuntimeError, subprocess.TimeoutExpired):
     print("\n" + "=" * 70)
     print("IMPORTANT -- one manual step still needed (this recalculation")
     print("helper only exists inside Claude's own sandbox, not here):")
-    print("  1. Open ict_growth_surprise_scatter.xlsx in Excel.")
+    print(f"  1. Open {OUTPUT_FILE} in Excel.")
     print("  2. Press Ctrl+S once (or just make any edit and undo it) --")
     print("     this forces Excel to recompute every formula AND rebuild")
     print("     every chart's own cached data points.")
