@@ -1,60 +1,39 @@
 """
 STANDALONE data collection: European Commission GDP growth FORECASTS
-(from AMECO's archived Spring/Autumn vintages, 2011-2025) matched
-against the subsequently REALIZED ANNUAL GDP growth (Eurostat),
-for the same 20 countries this project's other scripts use (AT, BE,
-CY, DE, EE, ES, FI, FR, GR, HR, IE, IT, LT, LU, LV, MT, NL, PT, SI, SK).
+(from AMECO's archived Spring/Autumn vintages, 2011-2025, and Spring
+2026) matched against realized GDP growth (Eurostat) for the same
+20 project countries (AT, BE, CY, DE, EE, ES, FI, FR, GR, HR, IE, IT,
+LT, LU, LV, MT, NL, PT, SI, SK).
 
-WHAT THIS ACTUALLY PROVIDES, stated precisely (see the chat discussion
-this script came out of): the European Commission does NOT produce
-quarterly forecasts -- DG ECFIN publishes ANNUAL GDP growth forecasts
-twice a year (Spring, Autumn), each forecasting the CURRENT year and
-1-2 years ahead. This script:
-  1. Downloads each Spring/Autumn AMECO vintage archive (real GDP
-     level, variable OVGD) and computes that vintage's own IMPLIED
-     annual growth forecast for its target year(s), from the LEVELS
-     as reported in that specific vintage (not a later, revised
-     figure).
-  2. Compares that ANNUAL forecast directly against the REALIZED
-     ANNUAL GDP growth for that SAME target year (Eurostat quarterly
-     levels, summed to an annual aggregate, then year-on-year growth
-     on that aggregate -- see fetch_realized_annual_growth()) -- ONE
-     row per (country, vintage, horizon), matching the genuinely
-     annual nature of the forecast itself (no quarterly broadcasting).
+FORECASTS: archive-specific real GDP levels (OVGD) are converted to
+annual percentage growth, 100 * (GDP[t] / GDP[t-1] - 1). Earlier
+vintages retain horizons 0 and 1. Spring 2026, from the official AMECO
+archive dated 3 June 2026, adds horizon 0 for target year 2026 only.
 
-DATA AVAILABILITY, stated honestly:
-  - Vintage coverage: Spring/Autumn 2011 through Autumn 2025 -- REAL,
-    verified download URLs (fetched directly from the EC's current
-    AMECO Archive page). Vintages before 2011 existed historically but
-    are NOT listed on the CURRENT archive page (likely dropped during
-    a website migration) -- NOT included here.
-  - 2026 (the current/live vintage, Spring 2026) is NOT in the archive
-    (the archive only holds PAST vintages) and the EC's documented
-    "Web API" for querying the live database
-    (ec.europa.eu/economy_finance/ameco/wq/series) returned an EMPTY
-    result even for the LITERAL example from the EC's own official
-    user manual when tested live -- this API appears to be non-
-    functional or deprecated (the EC's own archive page notes the
-    entire "old interface" is being phased out before Autumn 2026).
-    2026 is therefore NOT covered by this script.
-  - HONESTY NOTE on the archive ZIP files' internal format: AMECO's
-    text-file convention (documented in EC reference material) uses
-    semicolon-separated rows with a series code combining a country
-    code and a variable code (e.g. "NLD.1.0.0.0.OVGD" for a level
-    variable), one column per year -- this parsing logic follows that
-    documented convention but was NOT verified against an actual
-    downloaded, unzipped file (this sandbox could not reach
-    ec.europa.eu directly; only web_fetch, which does not preserve
-    raw ZIP bytes, was usable for verification). If parsing fails on a
-    real run, the diagnostic output (raw file list, first lines of
-    each candidate file) is printed specifically so the actual format
-    can be inspected and the parser adjusted.
+REALIZATIONS: Eurostat quarterly real GDP volumes (namq_10_gdp,
+B1GQ, CLV10_MEUR, SCA).
+  - Through 2025, the existing annual construction is retained:
+    100 * ln(sum of four quarters in year t / sum in year t-1).
+  - For 2026 only, the requested provisional year-on-year growth is:
+    100 * ((GDP_2026Q1 + GDP_2026Q2 + GDP_2026Q3) /
+           (GDP_2025Q1 + GDP_2025Q2 + GDP_2025Q3) - 1).
+    All three quarters must be available in both years for the same
+    country. Q4 is deliberately excluded even if published later.
+    This is Jan-Sep year-on-year growth, not full-year growth or
+    an annualized quarterly growth estimate. It is matched to every
+    existing forecast targeting 2026 as well as Spring 2026.
 
-OUTPUT: ec_forecast_vs_realized.xlsx, one sheet "forecast_vs_realized"
-with columns: country, vintage (e.g. "Spring2015"), vintage_round
-(Spring/Autumn), vintage_year, target_year, horizon (0=current-year
-forecast, 1=next-year forecast), forecast_growth_annual_pct,
-realized_growth_annual_pct.
+Vintage source:
+https://economy-finance.ec.europa.eu/economic-research-and-databases/economic-databases/ameco-database/ameco-archive_en
+The Spring 2026 ZIP and its semicolon-separated OVGD level rows have
+been checked against the actual archived file. Earlier archive URLs
+and parser (including nested ZIP handling) are retained.
+
+OUTPUT: ec_forecast_vs_realized.xlsx, sheet "forecast_vs_realized".
+Unchanged columns: country, vintage, vintage_round, vintage_year,
+target_year, horizon, forecast_growth_annual_pct,
+realized_growth_annual_pct. The final column retains its original name
+for compatibility; its 2026 values are the provisional Q1-Q3 proxy.
 """
 
 import sys
@@ -140,9 +119,11 @@ AMECO_VINTAGE_URLS = {
     "Autumn2024": "https://economy-finance.ec.europa.eu/document/download/9c2630c3-6c25-456d-b484-6b05c202e8ce_en?filename=ameco0.zip",
     "Spring2025": "https://economy-finance.ec.europa.eu/document/download/b4b375e7-80a6-4581-b8fd-9c207790cd01_en?filename=ameco0.zip",
     "Autumn2025": "https://economy-finance.ec.europa.eu/document/download/92bd1d5e-35e8-4a94-a8b1-8d919ced4cdb_en?filename=ameco-autumn2025.zip",
+    # Official Spring 2026 archive (3 June 2026), not a mutable live database.
+    "Spring2026": "https://economy-finance.ec.europa.eu/document/download/d3ed1fcf-b29e-4d89-ae92-c7956592d355_en?filename=ameco-spring-2026.zip",
 }
-# NOTE: 2026 (current/live vintage) is deliberately NOT included here --
-# see the module docstring's "DATA AVAILABILITY" section for why.
+PARTIAL_REALIZATION_YEAR = 2026
+PARTIAL_REALIZATION_QUARTERS = (1, 2, 3)
 
 
 def _download_and_extract_zip(url, max_attempts=4):
@@ -358,11 +339,18 @@ def fetch_ec_gdp_forecasts(countries=COUNTRIES_ISO2):
         try:
             zf = _download_and_extract_zip(url)
         except SystemExit:
+            if vintage_name == "Spring2026":
+                raise RuntimeError(
+                    "The required Spring 2026 AMECO archive could not be downloaded. "
+                    "The existing workbook has not been overwritten.")
             print(f"  [!] Skipping {vintage_name} -- download failed after retries.")
             continue
 
-        levels = _parse_ameco_gdp_level(zf, ameco_codes)
+        with zf:
+            levels = _parse_ameco_gdp_level(zf, ameco_codes)
         if levels.empty:
+            if vintage_name == "Spring2026":
+                raise RuntimeError("No OVGD data extracted from the required Spring 2026 archive.")
             print(f"  [!] No GDP level data extracted for {vintage_name} -- skipping.")
             continue
 
@@ -375,14 +363,21 @@ def fetch_ec_gdp_forecasts(countries=COUNTRIES_ISO2):
         # vintage_year+1 (horizon 1); Autumn additionally often covers
         # vintage_year+2, but this script only uses horizons 0 and 1 for
         # consistency across both rounds.
-        for horizon, target_year in enumerate([vintage_year, vintage_year + 1]):
+        # The requested extension ends at target year 2026. Do not add
+        # Spring 2026's 2027 forecast without a 2027 realization.
+        target_years = ([vintage_year] if vintage_year == PARTIAL_REALIZATION_YEAR
+                        else [vintage_year, vintage_year + 1])
+        for horizon, target_year in enumerate(target_years):
             prior_year = target_year - 1
             for ameco_c in ameco_codes:
                 lvl_t = levels[(levels["ameco_country"] == ameco_c)
                                & (levels["year"] == target_year)]["gdp_level"]
                 lvl_t1 = levels[(levels["ameco_country"] == ameco_c)
                                 & (levels["year"] == prior_year)]["gdp_level"]
-                if lvl_t.empty or lvl_t1.empty or lvl_t1.iloc[0] == 0:
+                if (lvl_t.empty or lvl_t1.empty
+                        or not np.isfinite(lvl_t.iloc[0])
+                        or not np.isfinite(lvl_t1.iloc[0])
+                        or lvl_t.iloc[0] <= 0 or lvl_t1.iloc[0] <= 0):
                     continue
                 growth_pct = 100 * (lvl_t.iloc[0] / lvl_t1.iloc[0] - 1)
                 all_forecasts.append({
@@ -396,6 +391,17 @@ def fetch_ec_gdp_forecasts(countries=COUNTRIES_ISO2):
                 })
 
     result = pd.DataFrame(all_forecasts)
+    # Never silently produce a workbook without the newly requested vintage.
+    spring2026 = (result[(result["vintage"] == "Spring2026")
+                         & (result["target_year"] == PARTIAL_REALIZATION_YEAR)]
+                  if not result.empty else result)
+    missing_2026 = set(countries) - set(spring2026.get("country", []))
+    if missing_2026:
+        raise RuntimeError(
+            "Missing Spring 2026 GDP growth forecasts for: "
+            + ", ".join(sorted(missing_2026))
+            + ". Check the archive/OVGD extraction; workbook not overwritten.")
+    print(f"  [diagnostic] Spring 2026: {len(spring2026)} current-year forecasts.")
     print(f"\n  [diagnostic] EC GDP growth forecasts: {len(result)} "
           f"(country x vintage x horizon) rows across "
           f"{result['vintage'].nunique() if not result.empty else 0} vintages.")
@@ -403,26 +409,11 @@ def fetch_ec_gdp_forecasts(countries=COUNTRIES_ISO2):
 
 
 def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
-    """
-    Realized ANNUAL, year-on-year GDP growth (%), per country, from
-    Eurostat (dataset namq_10_gdp, na_item=B1GQ, unit=CLV10_MEUR,
-    s_adj=SCA) -- the SAME quarterly source and construction this
-    project's other scripts use for GDP level (see fetch_gdp_level()
-    in collect_ai_data.py), aggregated here to annual by SUMMING each
-    year's 4 quarterly levels (the standard practical approximation to
-    an official annual chain-linked figure when a separately-published
-    annual series isn't fetched directly -- chain-linked quarterly
-    volumes don't sum perfectly additively to the official annual
-    figure, but the discrepancy is minor and this keeps the realized
-    side on the exact same underlying data as this project's other
-    quarterly fetches). Annual growth is then the plain year-on-year
-    log-difference of that annual aggregate: 100*ln(level[t]/level[t-1]).
+    """Fetch Eurostat GDP volumes and compute historical and 2026 growth.
 
-    This annual REALIZED growth is what gets compared against the
-    (already annual) EC forecast, year for year -- replacing the
-    earlier quarterly-broadcast design (one forecast row per quarter)
-    with a single row per (country, vintage, horizon), since the EC's
-    forecast itself is annual and never was genuinely quarterly.
+    The same real-GDP level series as before is used. Historical years
+    retain the full-year log growth formula; 2026 uses the simple
+    Q1-Q3 year-on-year percentage change required by the user.
     """
     EUROSTAT_BASE = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data"
     params = {
@@ -432,6 +423,7 @@ def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
         "s_adj": "SCA",
         "geo": [ISO2_TO_EUROSTAT[c] for c in countries],
         "sinceTimePeriod": "2010-Q1",
+        "untilTimePeriod": f"{PARTIAL_REALIZATION_YEAR}-Q3",
     }
     r = requests.get(f"{EUROSTAT_BASE}/namq_10_gdp", params=params, timeout=60)
     r.raise_for_status()
@@ -440,15 +432,19 @@ def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
     import itertools as _itertools
     dims = js["dimension"]
     dim_ids = js["id"]
-    values = js["value"]
+    values = js.get("value", {})
     if isinstance(values, list):
         values = {str(i): v for i, v in enumerate(values) if v is not None}
 
     idx_lists = []
     for d in dim_ids:
         cat = dims[d]["category"]
-        order = sorted(cat["index"].items(), key=lambda kv: kv[1])
-        idx_lists.append([k for k, _ in order])
+        index = cat["index"]
+        if isinstance(index, list):
+            idx_lists.append(index)
+        else:
+            order = sorted(index.items(), key=lambda kv: kv[1])
+            idx_lists.append([k for k, _ in order])
 
     rows = []
     for flat_i, combo in enumerate(_itertools.product(*idx_lists)):
@@ -457,46 +453,84 @@ def fetch_realized_annual_growth(countries=COUNTRIES_ISO2):
             continue
         rows.append(dict(zip(dim_ids, combo), value=v))
 
+    if not rows:
+        raise RuntimeError("Eurostat returned no GDP volume observations.")
     df = pd.DataFrame(rows)
     df = df.rename(columns={"geo": "country", "time": "quarter"})
     df["country"] = df["country"].replace(EUROSTAT_TO_ISO2)
+    return _calculate_realized_growth(df, countries)
+
+
+def _calculate_realized_growth(quarterly_gdp, countries=COUNTRIES_ISO2):
+    """Match the same quarters of consecutive years, never partial totals.
+
+    The input is the decoded Eurostat GDP dataset with country, quarter,
+    and value columns. The returned schema is unchanged.
+    """
+    df = quarterly_gdp[["country", "quarter", "value"]].copy()
+    df = df[df["country"].isin(countries)]
     df["quarter"] = pd.PeriodIndex(df["quarter"], freq="Q")
     df["gdp_level"] = pd.to_numeric(df["value"], errors="coerce")
-    df = df[["country", "quarter", "gdp_level"]].dropna()
+    df = df[df["quarter"].notna()
+            & np.isfinite(df["gdp_level"]) & (df["gdp_level"] > 0)].copy()
+    if df.duplicated(["country", "quarter"]).any():
+        raise ValueError("Eurostat GDP contains duplicate country-quarter observations.")
     df["target_year"] = df["quarter"].dt.year
+    df["quarter_number"] = df["quarter"].dt.quarter
 
-    # Only keep years with all 4 quarters present, so the annual sum is
-    # a genuine full-year aggregate, not a partial-year undercount.
-    counts = df.groupby(["country", "target_year"])["quarter"].transform("count")
-    df = df[counts == 4]
+    def complete_totals(quarters):
+        """One total per country and year only when every required quarter exists."""
+        subset = df[df["quarter_number"].isin(quarters)]
+        totals = (subset.groupby(["country", "target_year"], as_index=False)
+                  .agg(gdp_level=("gdp_level", "sum"),
+                       n_quarters=("quarter_number", "nunique")))
+        return totals.loc[totals["n_quarters"] == len(quarters),
+                          ["country", "target_year", "gdp_level"]]
 
-    annual = (df.groupby(["country", "target_year"])["gdp_level"]
-              .sum().reset_index().sort_values(["country", "target_year"]))
-    annual["realized_growth_annual_pct"] = annual.groupby("country")["gdp_level"].transform(
-        lambda s: 100 * np.log(s / s.shift(1))
-    )
-    annual = annual.dropna(subset=["realized_growth_annual_pct"])
+    # Keep the original 2011-2025 annual log-growth convention intact.
+    # Join to exactly t-1 rather than shift blindly across possible gaps.
+    annual = complete_totals((1, 2, 3, 4))
+    annual = annual[annual["target_year"] < PARTIAL_REALIZATION_YEAR]
+    prior = annual.rename(columns={"gdp_level": "gdp_prior"}).copy()
+    prior["target_year"] += 1
+    historical = annual.merge(prior, on=["country", "target_year"],
+                              how="inner", validate="one_to_one")
+    historical["realized_growth_annual_pct"] = (
+        100 * np.log(historical["gdp_level"] / historical["gdp_prior"]))
 
-    print(f"  [diagnostic] Realized annual GDP growth: {len(annual)} country-year "
-          f"rows across {annual['country'].nunique()} countries.")
-    missing_countries = set(countries) - set(annual["country"])
-    if missing_countries:
-        print(f"  [!] No realized annual GDP growth available for: "
-              f"{', '.join(sorted(missing_countries))}")
-    return annual[["country", "target_year", "realized_growth_annual_pct"]]
+    # 2026 proxy: Q1-Q3 total divided by 2025 Q1-Q3 total,
+    # expressed as percentage growth (not a ratio or a log difference).
+    partial = complete_totals(PARTIAL_REALIZATION_QUARTERS)
+    current = partial.loc[partial["target_year"] == PARTIAL_REALIZATION_YEAR,
+                          ["country", "target_year", "gdp_level"]]
+    prior_partial = partial.loc[
+        partial["target_year"] == PARTIAL_REALIZATION_YEAR - 1,
+        ["country", "gdp_level"]].rename(columns={"gdp_level": "gdp_prior"})
+    provisional = current.merge(prior_partial, on="country", how="inner",
+                                validate="one_to_one")
+    provisional["realized_growth_annual_pct"] = (
+        100 * (provisional["gdp_level"] / provisional["gdp_prior"] - 1))
+
+    columns = ["country", "target_year", "realized_growth_annual_pct"]
+    result = pd.concat([historical[columns], provisional[columns]],
+                       ignore_index=True).sort_values(["country", "target_year"])
+    print(f"  [diagnostic] Historical full-year realized GDP growth: "
+          f"{len(historical)} country-year rows.")
+    print(f"  [diagnostic] 2026 Q1-Q3 year-on-year realized growth: "
+          f"{len(provisional)}/{len(countries)} countries.")
+    missing_2026 = set(countries) - set(provisional["country"])
+    if missing_2026:
+        print("  [!] Incomplete 2025/2026 Q1-Q3 GDP volumes (2026 realization "
+              "will be blank): " + ", ".join(sorted(missing_2026)))
+    return result.reset_index(drop=True)
 
 
 def build_forecast_vs_realized(countries=COUNTRIES_ISO2):
-    """
-    Combines fetch_ec_gdp_forecasts() and fetch_realized_annual_growth()
-    into one ANNUAL-frequency table: ONE row per (country, vintage,
-    horizon), pairing that vintage's forecast_growth_annual_pct for
-    target_year directly against the realized_growth_annual_pct for
-    that SAME year -- no quarterly broadcasting (the earlier design put
-    4 rows, one per quarter, under each forecast; both sides of the
-    comparison are genuinely annual here, matching what a Spring or
-    Autumn EC round actually forecasts: year t and year t+1 as a whole,
-    not any individual quarter within it).
+    """Pair every forecast with the realization for its country/target year.
+
+    All 2026 target-year forecasts, including Spring and Autumn 2025's
+    horizon-1 forecasts, use the same provisional Jan-Sep growth value.
+    Forecasts are full-year EC forecasts; 2026 realization is a proxy.
     """
     forecasts = fetch_ec_gdp_forecasts(countries)
     realized = fetch_realized_annual_growth(countries)
@@ -507,10 +541,15 @@ def build_forecast_vs_realized(countries=COUNTRIES_ISO2):
             "internal format did not match what this parser expected)."
         )
 
-    merged = forecasts.merge(realized, on=["country", "target_year"], how="left")
+    if realized[realized["target_year"] == PARTIAL_REALIZATION_YEAR].empty:
+        raise RuntimeError(
+            "No 2026 Q1-Q3 realizations available from Eurostat. "
+            "The existing workbook has not been overwritten.")
+    merged = forecasts.merge(realized, on=["country", "target_year"], how="left",
+                             validate="many_to_one")
     merged = merged.sort_values(["country", "vintage_year", "vintage_round", "horizon"])
 
-    print(f"\n  [diagnostic] Combined annual forecast-vs-realized table: {len(merged)} rows.")
+    print(f"\n  [diagnostic] Combined forecast-vs-realized table: {len(merged)} rows.")
     return merged[["country", "vintage", "vintage_round", "vintage_year", "target_year",
                     "horizon", "forecast_growth_annual_pct", "realized_growth_annual_pct"]]
 
@@ -518,7 +557,8 @@ def build_forecast_vs_realized(countries=COUNTRIES_ISO2):
 if __name__ == "__main__":
     print("=" * 70)
     print("Collecting EC Spring/Autumn GDP growth forecasts (AMECO archive,")
-    print("2011-2025) vs. realized ANNUAL GDP growth (Eurostat)")
+    print("2011-2025 + Spring 2026) vs. realized GDP growth (Eurostat)")
+    print("2026 realization: Jan-Sep 2026 versus Jan-Sep 2025 (provisional)")
     print("=" * 70)
 
     print(f"Configured countries ({len(COUNTRIES_ISO2)}): {', '.join(COUNTRIES_ISO2)}")
@@ -532,9 +572,21 @@ if __name__ == "__main__":
 
     with pd.ExcelWriter(OUTPUT_FILE, engine="openpyxl") as writer:
         result_out.to_excel(writer, sheet_name="forecast_vs_realized", index=False)
+        # Keep the workbook's columns and sheet name compatible with
+        # existing regression scripts, but document the 2026 exception.
+        from openpyxl.comments import Comment
+        note = Comment(
+            "Through 2025: 100 * ln(sum of Q1-Q4 GDP(t) / sum of Q1-Q4 GDP(t-1)). "
+            "2026 only: 100 * (sum of Q1-Q3 GDP(2026) / sum of Q1-Q3 GDP(2025) - 1). "
+            "2026 is a provisional Jan-Sep year-on-year proxy, not realized "
+            "full-year growth; the EC forecast remains full-year. "
+            "Source: Eurostat namq_10_gdp, B1GQ, CLV10_MEUR, SCA.",
+            "Definition and source")
+        note.width, note.height = 420, 160
+        writer.sheets["forecast_vs_realized"]["H1"].comment = note
 
     print(f"\n{OUTPUT_FILE.name} written -- {len(result_out)} rows, "
           f"sheet 'forecast_vs_realized'.")
-    print("Covers Spring/Autumn 2011-2025 vintages only -- see the module")
-    print("docstring for why 2000-2010 and 2026 are not included.")
+    print("Covers Spring/Autumn 2011-2025 and Spring 2026.")
+    print("2026 realizations use Q1-Q3 only; see the note in cell H1.")
     print("Upload this file back to Claude, or open it directly.")

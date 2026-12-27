@@ -25,6 +25,18 @@ directly, lagged one year as before. No extra GDP division, percentage
 conversion, or fallback to the old non-GDP ratios is applied. Missing
 or non-finite GDP ratios are excluded. The denominator in the updated
 data collector is the annual sum of quarterly real GDP from sheet gdp.
+
+2026 EXTENSION: the outcome year 2026 is required in full-sample and
+since-2020 analyses and in all six model specifications. Its realization
+is the provisional Jan-Sep year-on-year GDP growth from the updated EC
+forecast collector. Shock years are defined by target year (including
+2026), not forecast vintage. Shock-only descriptive charts retain their
+current-year Spring/Autumn forecast samples; regressions use both horizons.
+Focal explanatory variables still use t-1. Missing 2026 extended-support
+ratios alone may use the same country's 2025 ratio, with the actual source
+year recorded; where 2026 support exists it takes precedence. Other
+missing inputs are not imputed. Coverage checks prevent silent omission
+of the entire required year.
 """
 
 from pathlib import Path
@@ -69,7 +81,13 @@ PANEL_COUNTRIES = [
 # ----------------------------------------------------------------------
 # Edit this one line to change the years used for the shock-year charts,
 # bivariate comparisons, and interaction terms in all regressions.
-SHOCK_YEARS = [2020, 2022, 2025]
+SHOCK_YEARS = [2020, 2022, 2025, 2026]
+
+# Required year in the full-sample, since-2020, shock-year and regression
+# samples (the through-2019 subsample is intentionally unchanged).
+REQUIRED_ANALYSIS_YEAR = 2026
+# Only missing support values in this outcome year may use t-1.
+EXTENDED_SUPPORT_FALLBACK_YEAR = 2026
 
 
 # ----------------------------------------------------------------------
@@ -78,14 +96,15 @@ SHOCK_YEARS = [2020, 2022, 2025]
 # False: omit extended government support (default retains the prior controls).
 # True: use column E of support_ext (or support ext) in ai_data.xlsx,
 #       i.e. (D3PAY + D92PAY + D99PAY) / nominal GDP, in outcome year t.
-#       Standardized in each LPM and CRE estimation sample; no extra lag
-#       or GDP division is applied to this already-computed ratio.
-INCLUDE_EXTENDED_SUPPORT_CONTROL = False
+#       Use t if available; only missing 2026 ratios use the 2025 ratio.
+#       Standardized in each LPM and CRE estimation sample; no extra GDP
+#       division is applied to this already-computed ratio.
+INCLUDE_EXTENDED_SUPPORT_CONTROL = True
 
 # False: omit the State Aid control.
 # True: add standardized [State aid expenditure in year t / nominal GDP
 #       in year t-1] to every LPM and CRE-probit regression.
-INCLUDE_STATE_AID_CONTROL = True
+INCLUDE_STATE_AID_CONTROL = False
 # False: omit trade openness. True: add previous-year trade openness
 # (t-1 for an outcome in year t) to every LPM and CRE-probit regression.
 INCLUDE_TRADE_OPENNESS_CONTROL = True
@@ -204,6 +223,47 @@ forecast = restrict_to_country_panel(
     pd.read_excel(FORECAST_FILE),
     "ec_forecast_vs_realized.xlsx",
 )
+
+# Check the refreshed forecast workbook contains valid 2026 realizations,
+# rather than merely older forecasts targeting 2026 with blank outcomes.
+required_cols = {"country", "vintage", "vintage_round", "target_year", "horizon",
+                 "forecast_growth_annual_pct", "realized_growth_annual_pct"}
+missing_cols = required_cols - set(forecast.columns)
+if missing_cols:
+    raise ValueError(f"{FORECAST_FILE}: missing columns {sorted(missing_cols)}.")
+years = pd.to_numeric(forecast["target_year"], errors="coerce")
+if years.isna().any() or (years % 1 != 0).any():
+    raise ValueError(f"{FORECAST_FILE}: invalid target_year values.")
+forecast["target_year"] = years.astype(int)
+forecast["horizon"] = pd.to_numeric(forecast["horizon"], errors="coerce")
+if not forecast["horizon"].isin([0, 1]).all():
+    raise ValueError(f"{FORECAST_FILE}: horizon must be 0 or 1.")
+forecast["vintage_round"] = forecast["vintage_round"].astype("string").str.strip().str.title()
+# Missing/nonfinite realizations cannot define growth surprises; exclude
+# them before descriptive median splits as well as regression estimation.
+for col in ("forecast_growth_annual_pct", "realized_growth_annual_pct"):
+    forecast[col] = pd.to_numeric(forecast[col], errors="coerce")
+valid = (np.isfinite(forecast["forecast_growth_annual_pct"])
+         & np.isfinite(forecast["realized_growth_annual_pct"]))
+if not valid.all():
+    print(f"  [!] Excluded {int((~valid).sum())} forecast rows without a valid realization/forecast.")
+forecast = forecast.loc[valid].copy()
+forecast["shock_year_dummy"] = forecast["target_year"].isin(SHOCK_YEARS).astype(float)
+required_forecasts = forecast[forecast["target_year"] == REQUIRED_ANALYSIS_YEAR]
+current_year = required_forecasts[
+    (required_forecasts["horizon"] == 0)
+    & required_forecasts["vintage_round"].isin(["Spring", "Autumn"])]
+if required_forecasts.empty or current_year.empty:
+    raise ValueError(
+        f"{FORECAST_FILE}: no valid current-year Spring/Autumn forecast "
+        f"and realization for {REQUIRED_ANALYSIS_YEAR}. "
+        "Run the updated EC forecast collector first.")
+print(f"{REQUIRED_ANALYSIS_YEAR} forecast coverage: {len(required_forecasts)} rows, "
+      f"{required_forecasts['country'].nunique()} countries; "
+      f"{len(current_year)} current-year forecasts.")
+missing_countries = sorted(set(PANEL_COUNTRIES) - set(required_forecasts["country"]))
+if missing_countries:
+    print(f"  [!] {REQUIRED_ANALYSIS_YEAR} forecast/realization missing for {missing_countries}.")
 
 # A four-category forecast-type fixed effect is equivalent to the three
 # regressors below, with Spring/t as the omitted reference category:
@@ -328,8 +388,29 @@ def load_extended_support_control(workbook_path):
         raise ValueError(f"{workbook_path}: {sheet} column E contains no numeric ratios. "
                          "Check that Excel formulas have cached results.")
     raw["extended_support_source_year"] = raw["target_year"]
+    # Preserve the observed contemporaneous ratio when available. Only
+    # missing 2026 ratios can be replaced by the country's 2025 ratio.
+    # This works for both absent rows and present-but-blank cells.
+    fallback_year = EXTENDED_SUPPORT_FALLBACK_YEAR
+    has_current = set(raw.loc[
+        (raw["target_year"] == fallback_year)
+        & raw[EXTENDED_SUPPORT_CONTROL_RAW].notna(), "country"])
+    fallback = raw.loc[
+        (raw["target_year"] == fallback_year - 1)
+        & raw[EXTENDED_SUPPORT_CONTROL_RAW].notna()
+        & ~raw["country"].isin(has_current)].copy()
+    if not fallback.empty:
+        fallback["target_year"] = fallback_year
+        fallback_countries = set(fallback["country"])
+        raw = raw.loc[~((raw["target_year"] == fallback_year)
+                        & raw["country"].isin(fallback_countries))].copy()
+        raw = pd.concat([raw, fallback], ignore_index=True)
+        print(f"  [!] {fallback_year} extended support unavailable: using actual "
+              f"{fallback_year - 1} ratios for {sorted(fallback_countries)}.")
+    raw = raw.sort_values(["country", "target_year"]).reset_index(drop=True)
     print(f"Extended support source: {sheet}!E; "
-          f"{raw[EXTENDED_SUPPORT_CONTROL_RAW].notna().sum()} non-missing ratios.")
+          f"{raw[EXTENDED_SUPPORT_CONTROL_RAW].notna().sum()} non-missing ratios "
+          f"(including {len(fallback)} explicitly lagged fallback rows).")
     return raw
 
 
@@ -463,10 +544,65 @@ merged_ict = add_regression_controls(merged_ict)
 merged_hs = add_regression_controls(merged_hs)
 merged_corr = add_regression_controls(merged_corr)
 merged_ai_inv = add_regression_controls(merged_ai_inv)
+
+def check_required_year_coverage(merged, focal_col, label):
+    """Report latest-year descriptive and complete-case model coverage."""
+    control_cols = []
+    if INCLUDE_EXTENDED_SUPPORT_CONTROL:
+        control_cols.append(EXTENDED_SUPPORT_CONTROL_RAW)
+    if INCLUDE_STATE_AID_CONTROL:
+        control_cols.append(STATE_AID_CONTROL_RAW)
+    if INCLUDE_TRADE_OPENNESS_CONTROL:
+        control_cols.append(TRADE_OPENNESS_CONTROL_RAW)
+    for col in [focal_col] + control_cols:
+        numeric = pd.to_numeric(merged[col], errors="coerce")
+        merged[col] = numeric.where(np.isfinite(numeric))
+    year_rows = merged[merged["target_year"] == REQUIRED_ANALYSIS_YEAR]
+    descriptive = year_rows.dropna(subset=[focal_col])
+    if descriptive.empty:
+        raise ValueError(
+            f"{label}: no usable {REQUIRED_ANALYSIS_YEAR} observations. "
+            f"Check {REQUIRED_ANALYSIS_YEAR - 1} focal data in {AI_DATA_FILE.name}.")
+    current_year = descriptive[
+        (descriptive["horizon"] == 0)
+        & descriptive["vintage_round"].isin(["Spring", "Autumn"])]
+    if REQUIRED_ANALYSIS_YEAR in SHOCK_YEARS and current_year.empty:
+        raise ValueError(
+            f"{label}: no usable current-year shock observations for "
+            f"{REQUIRED_ANALYSIS_YEAR}; check both input workbooks.")
+    regression = descriptive.dropna(subset=control_cols)
+    if regression.empty:
+        missing = {c: int(descriptive[c].isna().sum()) for c in control_cols}
+        raise ValueError(
+            f"{label}: no complete-case {REQUIRED_ANALYSIS_YEAR} regression rows "
+            f"with the enabled controls. Missing counts: {missing}. "
+            "Refresh ai_data.xlsx or review the user control options; "
+            "no additional missing controls are imputed.")
+    missing_countries = sorted(set(PANEL_COUNTRIES) - set(regression["country"]))
+    print(f"  [coverage {REQUIRED_ANALYSIS_YEAR}] {label}: "
+          f"{len(descriptive)} descriptive rows ({descriptive['country'].nunique()} countries), "
+          f"{len(current_year)} current-year forecasts, "
+          f"{len(regression)} complete-case regression rows "
+          f"({regression['country'].nunique()} countries).")
+    if missing_countries:
+        print(f"  [!] {label}: {REQUIRED_ANALYSIS_YEAR} regression data missing for "
+              f"{missing_countries}.")
+
+
+for _panel, _col, _label in [
+    (merged_ict, "ict_share_gdp", "ICT investment/GDP"),
+    (merged_hs, "hs_export_share_gdp", "HS exports/GDP"),
+    (merged_corr, "stock_semis_corr_annual", "National-semiconductor correlation"),
+    (merged_ai_inv, "ai_inv_share", "AI incoming investment"),
+]:
+    check_required_year_coverage(_panel, _col, _label)
+
 print(f"Country panel ({len(PANEL_COUNTRIES)}): {', '.join(PANEL_COUNTRIES)}")
 print(f"Shock years ({len(SHOCK_YEARS)}): {SHOCK_YEARS_LIST_TEXT}")
 print("Extended support regression control: "
-      + ("ON -- standardized support/GDP ratio, year t (column E)"
+      + (f"ON -- standardized support/GDP ratio, year t (column E); "
+         f"use {EXTENDED_SUPPORT_FALLBACK_YEAR - 1} only if "
+         f"{EXTENDED_SUPPORT_FALLBACK_YEAR} is missing"
          if INCLUDE_EXTENDED_SUPPORT_CONTROL else "OFF"))
 print("State Aid regression control: "
       + ("ON -- standardized Aid(t)/GDP(t-1)"
@@ -634,7 +770,8 @@ ws_summary.cell(row=2, column=1, value=(
     "ICT investment/GDP: ict_inv!J (ict_share_gdp); "
     "HS exports/GDP: hs_export!M (share_gdp). "
     "Both use the previous year's ratio to real GDP as supplied; "
-    "missing ratios are excluded."
+    "missing ratios are excluded. 2026 uses provisional Jan-Sep realized growth. "
+    f"Shock years: {SHOCK_YEARS_LIST_TEXT}."
 )).font = Font(italic=True, size=9)
 
 # --- Data/chart sheet pairs: four explanatory variables x three periods ---
@@ -1078,7 +1215,7 @@ def write_special_years_chart(wb, var_key, raw_forecast, raw_explanatory, col, h
     # both rounds" as (up to) two rows per country per target year.
     df = raw_forecast[(raw_forecast["vintage_round"].isin(SHOCK_YEARS_ROUNDS))
                        & (raw_forecast["horizon"] == 0)
-                       & (raw_forecast["target_year"].isin(SHOCK_YEARS))].copy()
+                       & (raw_forecast["shock_year_dummy"] == 1)].copy()
 
     # Build a (country, source_year) -> explanatory value lookup for the
     # required t-1 years only.
@@ -1179,6 +1316,13 @@ def write_special_years_chart(wb, var_key, raw_forecast, raw_explanatory, col, h
     )
 
     years_str = SHOCK_YEARS_LABEL
+    if REQUIRED_ANALYSIS_YEAR in SHOCK_YEARS:
+        n_required_shock = int((df_sorted["target_year"] == REQUIRED_ANALYSIS_YEAR).sum())
+        if not n_required_shock:
+            raise ValueError(f"{header}: required shock year {REQUIRED_ANALYSIS_YEAR} "
+                             "has no observations in the shock-only chart.")
+        print(f"  [coverage {REQUIRED_ANALYSIS_YEAR}] {header}, shock-only chart: "
+              f"{n_required_shock} observations.")
     rounds_str = " & ".join(SHOCK_YEARS_ROUNDS)
     chart_title = (f"Growth surprise ({rounds_str} forecast) vs. {header} "
                     f"-- {years_str}")
@@ -1827,7 +1971,7 @@ CONTROL_OUTPUT_SPECS = []
 if INCLUDE_EXTENDED_SUPPORT_CONTROL:
     CONTROL_OUTPUT_SPECS.append((
         EXTENDED_SUPPORT_CONTROL_STD,
-        ["psi (std Extended support/GDP(t))", "SE(psi)", "p(psi)"],
+        ["psi (std Extended support/GDP)", "SE(psi)", "p(psi)"],
     ))
 if INCLUDE_STATE_AID_CONTROL:
     CONTROL_OUTPUT_SPECS.append((
@@ -1860,7 +2004,7 @@ def _write_control_results(ws, row_idx, next_col, result):
 
 control_equation_terms = []
 if INCLUDE_EXTENDED_SUPPORT_CONTROL:
-    control_equation_terms.append("psi*std[Extended support/GDP(t)]")
+    control_equation_terms.append("psi*std[Extended support/GDP(input year)]")
 if INCLUDE_STATE_AID_CONTROL:
     control_equation_terms.append("phi*std[Aid(t)/GDP(t-1)]")
 if INCLUDE_TRADE_OPENNESS_CONTROL:
@@ -1872,7 +2016,10 @@ CONTROL_EQUATION_TERM = (
 
 control_setting_parts = []
 if INCLUDE_EXTENDED_SUPPORT_CONTROL:
-    control_setting_parts.append("standardized extended support/GDP(t), column E")
+    control_setting_parts.append(
+        f"standardized extended support/GDP(t), column E "
+        f"({EXTENDED_SUPPORT_FALLBACK_YEAR - 1} only when "
+        f"{EXTENDED_SUPPORT_FALLBACK_YEAR} is missing)")
 if INCLUDE_STATE_AID_CONTROL:
     control_setting_parts.append("standardized Aid(t)/GDP(t-1)")
 if INCLUDE_TRADE_OPENNESS_CONTROL:
@@ -1959,9 +2106,21 @@ def write_regression_data_block(regression_number, label, df_src, x_col, model_e
         cols += ["vintage_round", "horizon"] + FORECAST_TYPE_CONTROL_COLS
     if "explanatory_source_year" in df_src.columns:
         cols.append("explanatory_source_year")
-    cols += ["growth_surprise", "positive_growth_surprise", x_col] + model_extras + diagnostic_cols
+    # Audit the common shock designation even in plain-X specifications
+    # (a standalone shock main effect is absorbed by outcome-year FE).
+    cols += ["growth_surprise", "positive_growth_surprise", x_col] + model_extras
+    cols += ["shock_year_dummy"] + diagnostic_cols
     cols = list(dict.fromkeys(cols))
     d = df_src.dropna(subset=required).copy()
+    required_rows = d[d["target_year"] == REQUIRED_ANALYSIS_YEAR]
+    if required_rows.empty:
+        raise ValueError(
+            f"Regression {regression_number}: {label} has no complete-case "
+            f"{REQUIRED_ANALYSIS_YEAR} observations; review the data/controls.")
+    print(f"  [coverage {REQUIRED_ANALYSIS_YEAR}] Regression {regression_number}, "
+          f"{label}: {len(required_rows)} observations, "
+          f"{required_rows['country'].nunique()} countries; "
+          f"{int(required_rows['shock_year_dummy'].sum())} shock observations.")
     d["positive_growth_surprise"] = (d["growth_surprise"] > 0).astype(int)
     d = d[cols]
 
@@ -2337,6 +2496,8 @@ reg_start_row = charts_end_row + 3
 ws_summary.cell(row=reg_start_row, column=1,
     value="Two binary-outcome panel models: LPM and Mundlak CRE probit. "
           "Outcome is 1(growth_surprise > 0); each focal X is observed in t-1. "
+          "2026 realized growth is the provisional Jan-Sep 2026 vs Jan-Sep 2025 rate. "
+          f"Shock years: {SHOCK_YEARS_LIST_TEXT}. "
           + CONTROL_SETTING_NOTE + FORECAST_TYPE_SETTING_NOTE
 ).font = Font(italic=True, size=9, color="800000")
 for col_letter in "BCDEFGHIJKLMNO":
@@ -2453,7 +2614,6 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
         elif interaction_col_name == "interaction":
             x_col_std = x_col + "_std"
             df_src[x_col_std] = _standardize(df_src[x_col])
-            df_src["shock_year_dummy"] = df_src["target_year"].isin(SHOCK_YEARS_SET).astype(float)
             df_src["interaction"] = df_src[x_col_std] * df_src["shock_year_dummy"]
             control_cols = _prepare_regression_controls(
                 df_src, ["growth_surprise", x_col_std, "interaction"])
@@ -2507,7 +2667,6 @@ for group_label, specs, interaction_col_name in probit_primary_spec_groups:
                 df_src[x_col].isna(), np.nan,
                 np.where(df_src[x_col] > median_val, df_src[x_col], 0.0))
             df_src["above_median"] = _standardize(df_src["above_median_raw"])
-            df_src["shock_year_dummy"] = df_src["target_year"].isin(SHOCK_YEARS_SET).astype(float)
             df_src["above_x_shock"] = df_src["above_median"] * df_src["shock_year_dummy"]
             control_cols = _prepare_regression_controls(
                 df_src, ["growth_surprise", "above_median", "above_x_shock"])
@@ -2585,8 +2744,6 @@ for group_label, specs, interaction_col_name in lpm_spec_groups:
         elif interaction_col_name == "interaction":
             focal_col = x_col + "_std"
             df_model[focal_col] = _standardize(df_model[x_col])
-            df_model["shock_year_dummy"] = df_model["target_year"].isin(
-                SHOCK_YEARS_SET).astype(float)
             df_model["interaction"] = (
                 df_model[focal_col] * df_model["shock_year_dummy"])
             control_cols = _prepare_regression_controls(
@@ -2602,8 +2759,6 @@ for group_label, specs, interaction_col_name in lpm_spec_groups:
                          df_model[x_col], 0.0))
             df_model["above_median"] = _standardize(
                 df_model["above_median_raw"])
-            df_model["shock_year_dummy"] = df_model["target_year"].isin(
-                SHOCK_YEARS_SET).astype(float)
             df_model["above_x_shock"] = (
                 df_model["above_median"] * df_model["shock_year_dummy"])
             focal_col = "above_median"
