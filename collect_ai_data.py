@@ -67,6 +67,17 @@ FUTURE-PROOFING, stated honestly (what is and isn't automatic here):
     optional index_<ISO2>.csv files override a source when necessary.
     SAX uses the official Bratislava exchange CSV first; a stale
     secondary or local series triggers a warning.
+  - Estonia, Latvia and Lithuania each query Nasdaq's official daily
+    gross total-return index history through FRED *and* Yahoo Finance.
+    Use the source with the most usable consecutive-quarter returns,
+    then the most observed quarters and good freshness; prefer FRED
+    on a coverage/freshness tie. A recent but truncated Yahoo series
+    must never take precedence over a longer usable history. FRED's
+    confirmed public histories start in 2008Q4, rather than 2000.
+    Direct Nasdaq extended-history downloads require login, so FRED
+    is the automatic official-data route. Individual source histories
+    are not spliced, rebased, interpolated or silently backfilled.
+    Optional index_<ISO2>.csv exchange exports still take precedence.
   - AMECO EC-forecast vintages are handled by the SEPARATE
     collect_ec_forecast_data.py script, not this one -- see that
     script's own docstring for its (also only partially automatable)
@@ -201,8 +212,12 @@ COUNTRYECONOMY_INDICES = {
     "SI": ("slovenia", "SBITOP", "https://ljse.si/si/indeks/365?isin=SI0026109882&tab=index_history"),
     "SK": ("slovakia", "SAX", "https://www.bsse.sk/bcpb/en/indices/sax-index/"),
 }
-# Same official Nasdaq benchmarks published on FRED, if Yahoo does not
-# return daily data. FRED's history may start later than Yahoo's.
+# Same official Nasdaq benchmarks published on FRED. Always compare their
+# historical coverage with Yahoo (not merely the latest date). Public FRED
+# daily histories for all three benchmarks begin in November 2008.
+# Sources: https://fred.stlouisfed.org/series/NASDAQOMXTGI (OMX Tallinn GI),
+#          https://fred.stlouisfed.org/series/NASDAQOMXRGI (OMX Riga GI),
+#          https://fred.stlouisfed.org/series/NASDAQOMXVGI (OMX Vilnius GI).
 FRED_NATIONAL_INDICES = {
     "EE": "NASDAQOMXTGI", "LV": "NASDAQOMXRGI", "LT": "NASDAQOMXVGI",
 }
@@ -1607,7 +1622,7 @@ def fetch_ai_investment(gdp_df):
 
 
 # ----------------------------------------------------------------------
-# 5. National and semiconductor equity indices (Yahoo Finance)
+# 5. National and semiconductor equity indices (Yahoo Finance / FRED / exchanges)
 # ----------------------------------------------------------------------
 
 def _clean_index_levels(dates, values, label):
@@ -1662,6 +1677,92 @@ def _fetch_fred_national_index(series_id):
     return _clean_index_levels(data[date_col], data[series_id], series_id)
 
 
+def _quarterly_index_levels(levels):
+    """Last observed close in each quarter; explicitly preserve internal gaps."""
+    q = levels.groupby(levels.index.to_period("Q")).last()
+    return q.reindex(pd.period_range(q.index.min(), q.index.max(), freq="Q"))
+
+
+def _index_history_coverage(levels):
+    """Measure actual quarterly history, not merely the last observation.
+
+    The downstream analysis needs consecutive-quarter log returns and at
+    least eight consecutive returns for its rolling SOX correlation.
+    Count observed quarters and usable adjacent returns without interpolation.
+    """
+    q = _quarterly_index_levels(levels)
+    valid = q.notna()
+    adjacent = valid & valid.shift(1, fill_value=False)
+    return {
+        "first": levels.index.min(),
+        "last": levels.index.max(),
+        "quarters": int(valid.sum()),
+        "returns": int(adjacent.sum()),
+        "rolling_8q_windows": int((adjacent.rolling(8, min_periods=8).sum() == 8).sum()),
+        "missing_quarters": int((~valid).sum()),
+        "fresh": (pd.Timestamp(datetime.date.today()) - levels.index.max()).days <= 35,
+    }
+
+
+def _fetch_baltic_national_index(country, yahoo_ticker):
+    """Compare two independent downloads of the SAME official benchmark.
+
+    FRED supplies Nasdaq's history without a Nasdaq login. Query Yahoo as
+    well because its coverage may extend further back on future runs.
+    Choose a single consistent history: prioritize usable historical
+    returns, then observed quarters, freshness, and the official source.
+    Do not let a fresh single-quarter quote displace years of data, and
+    never splice observations from different providers or invent prices.
+    """
+    fred_id = FRED_NATIONAL_INDICES[country]
+    candidates = []
+    errors = []
+
+    for label, fetch, official in (
+        (f"FRED {fred_id} (Nasdaq)", lambda: _fetch_fred_national_index(fred_id), True),
+        ("Yahoo Finance", lambda: _fetch_yahoo_national_index(yahoo_ticker), False),
+    ):
+        try:
+            levels = fetch()
+            coverage = _index_history_coverage(levels)
+            print(f"  [diagnostic] {country} candidate {label}: "
+                  f"{coverage['first'].date()} to {coverage['last'].date()}, "
+                  f"{coverage['quarters']} observed quarters, "
+                  f"{coverage['returns']} consecutive-quarter returns, "
+                  f"{coverage['missing_quarters']} internal missing quarters; "
+                  f"{'fresh' if coverage['fresh'] else 'stale'}")
+            # Full history first. A stale but much longer history is kept
+            # with a warning instead of replacing it by a recent fragment.
+            # When coverage and freshness are comparable, prefer the
+            # official Nasdaq feed distributed by FRED.
+            score = (coverage["returns"], coverage["quarters"],
+                     coverage["fresh"], official, coverage["last"])
+            candidates.append((score, levels, label, coverage))
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            print(f"  [!] {country}: {label} index download failed ({exc}).")
+
+    if not candidates:
+        raise ValueError(f"{country}: neither FRED nor Yahoo returned usable data: "
+                         + "; ".join(errors))
+
+    _, levels, source, coverage = max(candidates, key=lambda x: x[0])
+    if not coverage["fresh"] and any(c[3]["fresh"] for c in candidates):
+        print(f"  [!] {country}: retaining the longer {source} history, "
+              "although an alternative is newer but has less usable history. "
+              "An updated full exchange export can override this selection.")
+    print(f"  [diagnostic] {country}: selected {source} based on quarterly history "
+          f"({coverage['quarters']} quarters; {coverage['returns']} usable returns).")
+    # Keep existing ticker in the workbook, even when FRED supplies it.
+    return levels, yahoo_ticker, source
+
+
+def _fetch_yahoo_national_index(yahoo_ticker):
+    """Validate a Yahoo index history using the same rules as FRED."""
+    raw = _yf_close_series(yahoo_ticker)
+    return _clean_index_levels(raw.index, raw.to_numpy(), yahoo_ticker)
+
+
 def _fetch_official_sax_index():
     """Fetch the Bratislava Stock Exchange's public CSV export in 5-year chunks.
 
@@ -1714,26 +1815,25 @@ def _national_index_source(country):
         return _clean_index_levels(data[cols["date"]], data[cols["close"]],
                                    ticker), ticker, str(local_path)
 
+    # For the Baltics, a successful/current Yahoo download alone is no
+    # longer sufficient. Compare it with the official FRED history.
+    if country in FRED_NATIONAL_INDICES:
+        return _fetch_baltic_national_index(country, yahoo_ticker)
+
     if yahoo_ticker:
         try:
-            raw = _yf_close_series(yahoo_ticker)
-            levels = _clean_index_levels(raw.index, raw.to_numpy(), ticker)
-            # If Yahoo returns a stale history for a Baltic market, try
-            # the equivalent official FRED series instead of copying stale closes.
-            if country not in (set(FRED_NATIONAL_INDICES) | {"GR"}) or (
+            levels = _fetch_yahoo_national_index(yahoo_ticker)
+            if country != "GR" or (
                 pd.Timestamp(datetime.date.today()) - levels.index.max()
             ).days <= 35:
                 return levels, ticker, "Yahoo Finance"
             print(f"  [!] {country}: Yahoo data appear stale; trying secondary source.")
         except Exception as exc:
-            if country not in (set(FRED_NATIONAL_INDICES) | {"GR"}):
+            if country != "GR":
                 raise
             print(f"  [!] {country}: Yahoo Finance failed ({exc}); trying secondary source.")
-        if country == "GR":
-            return (_fetch_countryeconomy_index(GREECE_INDEX_FALLBACK, ticker),
-                    ticker, "CountryEconomy (Athens General Index)")
-        fred_id = FRED_NATIONAL_INDICES[country]
-        return _fetch_fred_national_index(fred_id), ticker, f"FRED {fred_id}"
+        return (_fetch_countryeconomy_index(GREECE_INDEX_FALLBACK, ticker),
+                ticker, "CountryEconomy (Athens General Index)")
 
     slug, ticker, official_url = alternative
     if country == "SK":
@@ -1755,8 +1855,9 @@ def _national_index_source(country):
 def fetch_national_indices_raw(countries=COUNTRIES):
     """Last observed closing index level per quarter and consecutive-quarter
     log return, from the national headline equity benchmark for each country.
-    Uses the existing Yahoo symbols, documented Nasdaq FRED fallbacks, and
-    actual index history for the smaller exchanges. Never substitutes ETFs
+    Uses Yahoo symbols, compares FRED's official Nasdaq history with Yahoo
+    for the Baltics, and uses actual index history for the smaller exchanges.
+    Never substitutes ETFs
     or fills missing price data with invented observations.
     """
     out = []
@@ -1782,10 +1883,19 @@ def fetch_national_indices_raw(countries=COUNTRIES):
 
         # Use the last close in each quarter; full-quarter gaps remain NaN,
         # so a return cannot jump from one observed quarter over an absent one.
-        period = levels.index.to_period("Q")
-        q = levels.groupby(period).last()
-        q = q.reindex(pd.period_range(q.index.min(), q.index.max(), freq="Q"))
+        q = _quarterly_index_levels(levels)
         ret = np.log(q / q.shift(1))
+        coverage = _index_history_coverage(levels)
+        if q.index.min() > pd.Period(SAMPLE_START, freq="Q"):
+            print(f"  [!] {c} {ticker}: history starts in {q.index.min()}, "
+                  f"later than requested {pd.Period(SAMPLE_START, freq='Q')}.")
+        if coverage["missing_quarters"]:
+            print(f"  [!] {c} {ticker}: {coverage['missing_quarters']} internal "
+                  "missing quarters; corresponding levels and affected returns remain missing.")
+        if not coverage["rolling_8q_windows"]:
+            print(f"  [!] WARNING: {c} {ticker} has no eight consecutive quarterly "
+                  "log returns; the downstream 8-quarter SOX correlation cannot be calculated. "
+                  "Check the source diagnostics or supply a full same-index export.")
         df = pd.DataFrame({"close": q, "log_ret": ret})
         df.index.name = "quarter"
         df = df.reset_index()
