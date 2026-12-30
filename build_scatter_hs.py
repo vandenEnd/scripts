@@ -1,7 +1,8 @@
 """Descriptive analysis and binary-outcome panel regressions for GDP growth surprises.
 
-OUTPUT: summary_20, summary_10, data_regr, source_data, robust_beta,
-robust_gamma1, robust_gamma2, shocks_beta, shocks_gamma1, shocks_gamma2.
+OUTPUT: summary_20, summary_10, data_regr, source_data, robust_high_low,
+robust_beta, robust_gamma1, robust_gamma2, shocks_beta, shocks_gamma1, shocks_gamma2,
+summary_20_wild, summary_10_wild.
 The two summary sheets use identical analysis and layout: the main
 20-country panel and the separately specified 10-country panel.
 All descriptive tests, medians, standardization, LPM/CRE estimations,
@@ -10,8 +11,10 @@ nine charts, LPM at row 77, CRE at row 149 and the compact results table.
 The 10-country source and regression observations are appended to
 separate labelled sections of source_data and data_regr, respectively;
 each summary's live formulas refer to its own source observations.
-The six robustness sheets continue to use only the main (20-country)
-sample.
+The six leave-one-out robustness sheets continue to use only the main
+(20-country) sample. A seventh robustness sheet, robust_high_low, reports
+the joint high-/low-exposure LPM and formal gamma_H - gamma_L and
+beta_H - beta_L tests for each of the four exposures in both country panels.
 The robust_* sheets contain four leave-one-country-out charts and their
 data. robust_beta reports beta in model (1), robust_gamma1 reports the
 shock-interaction gamma in model (2), and robust_gamma2 reports the
@@ -29,6 +32,23 @@ leftmost Full sample point, showing the corresponding unrestricted LPM
 coefficient and its own country-clustered 95% t confidence interval. The
 dashed horizontal line continues to indicate that same coefficient.
 
+JOINT HIGH-/LOW-EXPOSURE ROBUSTNESS (robust_high_low):
+  X_H = X(t-1) / sd(X) if X(t-1) > its median, otherwise 0.
+  X_L = X(t-1) / sd(X) if X(t-1) <= its median, otherwise 0.
+  The same pooled median and original-X standard deviation are computed
+  separately for each exposure and country panel, before control exclusions
+  as in the main LPM's exposure preparation. Both components use the SAME
+  scale, so their slopes are directly comparable. Repeated forecast rows
+  retain the same weights as in the main models.
+  LPM: S = country FE + year FE + beta_H*X_H + beta_L*X_L
+           + gamma_H*X_H*D + gamma_L*X_L*D + enabled controls + error.
+  Control/shock products follow INTERACT_CONTROLS_WITH_SHOCK as in model (2).
+  Test H0: gamma_H - gamma_L = 0 and H0: beta_H - beta_L = 0 separately,
+  using the full country-clustered covariance (including each pair's
+  covariance) and t(G-1) inference. Both contrasts are reported together
+  in the beta table (rows 8-16) and gamma table (rows 18-26). A non-estimable
+  difference is explicitly flagged, never imputed.
+
 MODELS ESTIMATED (only these two model families):
   LPM: Linear probability model J=1(realized GDP growth - forecast > 0),
        estimated by least squares with country and year fixed effects.
@@ -41,7 +61,20 @@ For each focal explanatory variable, both models use three specifications:
   (2)/(5) X plus its interaction with the outcome-year shock dummy.
   (3)/(6) Standardized above-median magnitude (X when above its median,
           otherwise zero) plus its interaction with the shock dummy.
-All use country-clustered standard errors and the enabled controls below.
+All original output uses country-clustered standard errors and the enabled
+controls below. The two rightmost summary_*_wild sheets use the exact same
+fitted coefficients, samples, controls and descriptive tests, but report
+wild-cluster-bootstrap standard errors (SD of bootstrap draws) and
+two-sided studentized empirical bootstrap p-values/stars for all six models.
+LPM: unrestricted wild residual bootstrap (exact OLS resample estimates).
+CRE probit: one-step wild score bootstrap based on the integrated country
+likelihood scores and fixed observed information, following the score
+bootstrap principle of Kline and Santos (2012)
+(working paper: https://www.nber.org/papers/w16127, doi:10.3386/w16127). CRE AMEs use their
+linearized gradients with the same score draws. This is not a full nonlinear
+refit or a null-imposed restricted bootstrap. With only 10 or 20 clusters,
+bootstrap inference is still approximate. The ordinary summaries and
+existing robustness tests stay unchanged.
 By default, (2)/(3)/(5)/(6) also interact every enabled economic control
 and forecast-type indicator with the outcome-year shock dummy. Their
 main effects remain included. The standalone shock dummy is absorbed by
@@ -185,6 +218,15 @@ INCLUDE_FORECAST_TYPE_FIXED_EFFECTS = True
 # in addition to their main effects. False: interact only the focal X.
 # Models (1), (4) are unaffected. Year FE absorb the standalone shock dummy.
 INTERACT_CONTROLS_WITH_SHOCK = True
+
+# ----------------------------------------------------------------------
+# USER OPTIONS: Wild-cluster-bootstrap summary sheets
+# ----------------------------------------------------------------------
+# A reproducible unrestricted bootstrap with one independent multiplier per
+# country, shared across every observation of that country. Webb six-point
+# symmetric weights are used for both panels, including the 10-country one.
+WILD_BOOTSTRAP_REPS = 9999
+WILD_BOOTSTRAP_SEED = 20261230
 
 EXTENDED_SUPPORT_CONTROL_RAW = "extended_support_share"
 EXTENDED_SUPPORT_CONTROL_STD = "extended_support_share_std"
@@ -707,7 +749,8 @@ bold = Font(bold=True)
 from scipy import stats as _stats
 
 
-def _country_clustered_cov(bread, score_obs, cluster_labels, estimator_name):
+def _country_clustered_cov(bread, score_obs, cluster_labels, estimator_name,
+                           model_rank=None):
     """
     Country-clustered sandwich covariance for the linear probability model.
     `bread` is the inverse information matrix appropriate to the estimator;
@@ -718,6 +761,8 @@ def _country_clustered_cov(bread, score_obs, cluster_labels, estimator_name):
     cluster_labels = np.asarray(cluster_labels)
     clusters = pd.unique(cluster_labels)
     n, k = score_obs.shape
+    if model_rank is not None:
+        k = model_rank
     n_clusters = len(clusters)
     if n_clusters < 2:
         raise ValueError(
@@ -737,8 +782,66 @@ def _country_clustered_cov(bread, score_obs, cluster_labels, estimator_name):
     return cov, n_clusters
 
 
+def _webb_wild_weights(n_clusters, reps=None, seed=None):
+    """Webb's symmetric six-point distribution, E(w)=0 and E(w^2)=1."""
+    reps = WILD_BOOTSTRAP_REPS if reps is None else int(reps)
+    seed = WILD_BOOTSTRAP_SEED if seed is None else int(seed)
+    if n_clusters < 2 or reps < 2:
+        raise ValueError("Wild bootstrap requires at least two clusters and draws.")
+    support = np.array([-np.sqrt(1.5), -1.0, -np.sqrt(0.5),
+                        np.sqrt(0.5), 1.0, np.sqrt(1.5)])
+    return np.random.default_rng(seed).choice(support, size=(reps, n_clusters))
+
+
+def _wild_draws(bread, cluster_scores):
+    """One weight per cluster per draw; fixed-Hessian parameter increments.
+
+    In a linear model these equal exactly the OLS coefficient increments
+    from y* = X beta_hat + w_g residual (no re-binarizing y*).
+    In a nonlinear model they implement the one-step wild score bootstrap.
+    """
+    influence = np.asarray(cluster_scores) @ bread.T
+    weights = _webb_wild_weights(len(influence))
+    return weights, influence, weights @ influence
+
+
+def _wild_statistics(point, deviations, resample_se, observed_se):
+    """SD of bootstrap increments and a centered unrestricted bootstrap-t p.
+
+    Use the original clustered SE to studentize the observed coefficient;
+    each draw is studentized with its own wild-bootstrap clustered SE.
+    The finite Monte Carlo +1 convention avoids a zero reported p-value.
+    """
+    deviations = np.asarray(deviations, dtype=float)
+    resample_se = np.asarray(resample_se, dtype=float)
+    valid = np.isfinite(deviations) & np.isfinite(resample_se) & (resample_se > 0)
+    se = float(np.std(deviations, ddof=1)) if np.isfinite(deviations).all() else np.nan
+    if not np.isfinite(point) or not np.isfinite(observed_se) or observed_se <= 0 or not valid.any():
+        return {"se": se, "p_value": np.nan, "valid_draws": int(valid.sum())}
+    observed_t = abs(point / observed_se)
+    draws_t = np.abs(deviations[valid] / resample_se[valid])
+    p = (1 + np.count_nonzero(draws_t >= observed_t)) / (1 + len(draws_t))
+    return {"se": se, "p_value": float(p), "valid_draws": int(valid.sum())}
+
+
+def _wild_score_statistics(point, gradient, wild, correction, observed_se):
+    """Studentized fixed-information score bootstrap for a smooth estimand.
+
+    At the fitted parameter, the wild score contributions are w_g s_g.
+    Apply the gradient (unit vector for a coefficient; AME gradient for
+    an average partial effect) to each country's influence and studentize
+    with the weighted cluster-score sandwich for that draw.
+    """
+    weights, influence, increments = wild
+    projected = influence @ gradient
+    deviations = increments @ gradient
+    draw_se = np.sqrt(np.maximum(correction * ((weights ** 2) @ (projected ** 2)), 0.0))
+    return _wild_statistics(point, deviations, draw_se, observed_se)
+
+
 def panel_lpm_two_way_fe(df, y_col, x_col, entity_col="country",
-                         time_col="target_year", extra_cols=None, design_control_cols=None):
+                         time_col="target_year", extra_cols=None, design_control_cols=None,
+                         linear_contrasts=None, require_identified_cols=(), wild_bootstrap=False):
     """Two-way fixed-effects LPM, estimated by least squares on a binary outcome.
 
     Outcome is 1 if y_col > 0, otherwise 0; missing values are excluded.
@@ -772,28 +875,100 @@ def panel_lpm_two_way_fe(df, y_col, x_col, entity_col="country",
     y = (d[y_col] > 0).astype(float).to_numpy()
     X_mat = X.values
 
-    beta_hat, _, _, _ = np.linalg.lstsq(X_mat, y, rcond=None)
+    beta_hat, _, model_rank, _ = np.linalg.lstsq(X_mat, y, rcond=None)
+    # The joint robustness test needs the covariance of both shock slopes.
+    # Check that the focal coefficients and requested contrasts are actually
+    # identified, even if a nuisance control is redundant. The original LPM
+    # calls do not request contrasts and retain their original computation.
+    contrasts = {}
+    if linear_contrasts:
+        names = list(X.columns)
+        for name, weights in linear_contrasts.items():
+            c = np.zeros(len(names))
+            for col, weight in weights.items():
+                c[names.index(col)] = weight
+            contrasts[name] = c
+        if model_rank < len(names):
+            _, _, vt = np.linalg.svd(X_mat, full_matrices=False)
+            row_basis = vt[:model_rank]
+            restrictions = dict(contrasts)
+            for col in require_identified_cols:
+                c = np.zeros(len(names))
+                c[names.index(col)] = 1.0
+                restrictions[col] = c
+            for name, c in restrictions.items():
+                if np.linalg.norm(c - row_basis.T @ (row_basis @ c)) > 1e-8 * np.linalg.norm(c):
+                    raise ValueError(f"{name} is not identified (collinear design)")
+
     y_hat = X_mat @ beta_hat
     resid = y - y_hat
     n, k = X_mat.shape
 
-    bread = np.linalg.pinv(X_mat.T @ X_mat)
+    if contrasts:
+        # Computing the bread from the design pseudoinverse is stable even
+        # when only redundant nuisance columns are present.
+        design_pinv = np.linalg.pinv(
+            X_mat, rcond=np.finfo(float).eps * max(X_mat.shape))
+        bread = design_pinv @ design_pinv.T
+    else:
+        bread = np.linalg.pinv(X_mat.T @ X_mat)
     score_obs = X_mat * resid[:, None]
     cov, n_clusters = _country_clustered_cov(
-        bread, score_obs, d[entity_col].to_numpy(), "LPM"
+        bread, score_obs, d[entity_col].to_numpy(), "LPM",
+        model_rank=model_rank if contrasts else None,
     )
     se_all = np.sqrt(np.abs(np.diag(cov)))
     cluster_dof = n_clusters - 1
+
+    wild_by_col = {}
+    if wild_bootstrap:
+        # Exact unrestricted wild-residual bootstrap: weighted residuals
+        # are NOT thresholded into binary outcomes. Compute bootstrap OLS
+        # coefficient increments from cluster scores, and re-compute the
+        # residual-cluster sandwich in each draw using y* - X beta*.
+        cluster_labels = d[entity_col].to_numpy()
+        blocks = [np.flatnonzero(cluster_labels == entity) for entity in entities]
+        clustered_scores = np.vstack([score_obs[ix].sum(axis=0) for ix in blocks])
+        weights, influence, increments = _wild_draws(bread, clustered_scores)
+        names = [x_col] + reported_extra_cols
+        inds = [list(X.columns).index(col) for col in names]
+        target_bread = bread.T[:, inds]
+        draw_var = np.zeros((len(weights), len(inds)))
+        for g, ix in enumerate(blocks):
+            Xg = X_mat[ix]
+            corrected = (weights[:, g, None] * influence[g, inds][None, :]
+                         - increments @ (Xg.T @ Xg @ target_bread))
+            draw_var += corrected ** 2
+        correction = (n_clusters / (n_clusters - 1)) * ((n - 1) / (n - k))
+        draw_se = np.sqrt(np.maximum(correction * draw_var, 0.0))
+        for j, (name, idx) in enumerate(zip(names, inds)):
+            wild_by_col[name] = _wild_statistics(
+                beta_hat[idx], increments[:, idx], draw_se[:, j], se_all[idx])
 
     def _coef_stats(col_name):
         idx = list(X.columns).index(col_name)
         b, s = beta_hat[idx], se_all[idx]
         t = b / s
         p = 2 * (1 - _stats.t.cdf(abs(t), cluster_dof))
-        return {"beta": b, "se": s, "t_stat": t, "p_value": p}
+        stats = {"beta": b, "se": s, "t_stat": t, "p_value": p}
+        if wild_bootstrap:
+            stats["wild"] = wild_by_col[col_name]
+        return stats
 
     main = _coef_stats(x_col)
     extra = {col: _coef_stats(col) for col in reported_extra_cols}
+    contrast_stats = {}
+    for name, c in contrasts.items():
+        estimate = float(c @ beta_hat)
+        variance = float(c @ cov @ c)
+        if not np.isfinite(variance) or variance <= 0:
+            raise ValueError(f"{name}: clustered contrast variance is not positive")
+        se = np.sqrt(variance)
+        t = estimate / se
+        contrast_stats[name] = {
+            "beta": estimate, "se": se, "t_stat": t,
+            "p_value": 2 * _stats.t.sf(abs(t), cluster_dof),
+        }
     const_idx = list(X.columns).index("const")
     const_hat = beta_hat[const_idx]
 
@@ -802,7 +977,7 @@ def panel_lpm_two_way_fe(df, y_col, x_col, entity_col="country",
     r_squared = 1 - ss_res / ss_tot
 
     return {
-        **main, "extra": extra,
+        **main, "extra": extra, "contrasts": contrast_stats,
         "const": const_hat, "r_squared": r_squared, "n_obs": n_obs,
         "n_entities": len(entities), "n_periods": len(periods),
         "n_clusters": n_clusters,
@@ -811,7 +986,7 @@ def panel_lpm_two_way_fe(df, y_col, x_col, entity_col="country",
 
 def panel_cre_probit(df, y_col, x_col, entity_col="country",
                      time_col="target_year", extra_cols=None,
-                     quadrature_points=20, design_control_cols=None):
+                     quadrature_points=20, design_control_cols=None, wild_bootstrap=False):
     """Mundlak correlated-random-effects probit with a country intercept.
 
     Every substantive time-varying regressor in ``[x_col] + extra_cols`` is
@@ -1003,6 +1178,9 @@ def panel_cre_probit(df, y_col, x_col, entity_col="country",
         * ((n_obs - 1) / (n_obs - n_parameters)))
     covariance = correction * (bread @ meat @ bread)
     se_all = np.sqrt(np.abs(np.diag(covariance)))
+    # CRE resampling perturbs the INTEGRATED likelihood scores for whole
+    # countries, not binary responses or the Gauss-Hermite quadrature nodes.
+    wild = _wild_draws(bread, cluster_scores) if wild_bootstrap else None
 
     def _average_marginal_effect_stats(col_name):
         """Population-averaged marginal effect with delta-method inference.
@@ -1045,10 +1223,14 @@ def panel_cre_probit(df, y_col, x_col, entity_col="country",
         p_value = (
             2.0 * (1.0 - _stats.norm.cdf(abs(z_stat)))
             if np.isfinite(z_stat) else np.nan)
-        return {
+        stats = {
             "effect": ame, "se": standard_error,
             "z_stat": z_stat, "p_value": p_value,
         }
+        if wild_bootstrap:
+            stats["wild"] = _wild_score_statistics(
+                ame, gradient, wild, correction, standard_error)
+        return stats
 
     def _coef_stats(col_name):
         idx = list(X.columns).index(col_name)
@@ -1059,11 +1241,17 @@ def panel_cre_probit(df, y_col, x_col, entity_col="country",
         p_value = (
             2.0 * (1.0 - _stats.norm.cdf(abs(z_stat)))
             if np.isfinite(z_stat) else np.nan)
-        return {
+        stats = {
             "beta": coefficient, "se": standard_error,
             "z_stat": z_stat, "p_value": p_value,
             "ame": _average_marginal_effect_stats(col_name),
         }
+        if wild_bootstrap:
+            gradient = np.zeros(n_parameters)
+            gradient[idx] = 1.0
+            stats["wild"] = _wild_score_statistics(
+                coefficient, gradient, wild, correction, standard_error)
+        return stats
 
     main = _coef_stats(x_col)
     extra = {col: _coef_stats(col) for col in reported_extra_cols}
@@ -1761,6 +1949,7 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
     # the coefficient and average-marginal-effect panels of the compact table.
     summary_table_results = {}
     summary_table_ame_results = {}
+    wild_records = []
 
 
     regression_specs = [
@@ -2252,7 +2441,7 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
                     df_src, ["growth_surprise", x_col_std])
                 result = panel_cre_probit(
                     df_src, "growth_surprise", x_col_std,
-                    extra_cols=control_cols, design_control_cols=design_cols)
+                    extra_cols=control_cols, design_control_cols=design_cols, wild_bootstrap=True)
                 n_audit = write_regression_data_block(
                     4, label, df_src, x_col_std, model_extras=control_cols,
                     design_control_cols=design_cols, diagnostic_cols=[x_col] + _control_diagnostic_cols())
@@ -2290,7 +2479,7 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
                     interact_with_shock=True)
                 result = panel_cre_probit(
                     df_src, "growth_surprise", x_col_std,
-                    extra_cols=["interaction"] + control_cols, design_control_cols=design_cols)
+                    extra_cols=["interaction"] + control_cols, design_control_cols=design_cols, wild_bootstrap=True)
                 n_audit = write_regression_data_block(
                     5, label, df_src, x_col_std, model_extras=["interaction"] + control_cols,
                     design_control_cols=design_cols, diagnostic_cols=[x_col, "shock_year_dummy"] + _control_diagnostic_cols())
@@ -2344,7 +2533,7 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
                     interact_with_shock=True)
                 result = panel_cre_probit(
                     df_src, "growth_surprise", "above_median",
-                    extra_cols=["above_x_shock"] + control_cols, design_control_cols=design_cols)
+                    extra_cols=["above_x_shock"] + control_cols, design_control_cols=design_cols, wild_bootstrap=True)
                 n_audit = write_regression_data_block(
                     6, label, df_src, "above_median", model_extras=["above_x_shock"] + control_cols,
                     design_control_cols=design_cols, diagnostic_cols=[x_col, "above_median_raw", "shock_year_dummy"] + _control_diagnostic_cols())
@@ -2385,6 +2574,14 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
                     _clean_var_label(label), {})[6] = (
                         gamma["ame"]["effect"], gamma["ame"]["p_value"])
 
+            # Keep original estimates plus bootstrap inference and exact report row.
+            wild_records.append({
+                "row": row_idx, "label": label, "result": result,
+                "model": 4 if interaction_col_name is None else (5 if interaction_col_name == "interaction" else 6),
+                "focal_col": "above_median" if interaction_col_name == "above_x_shock" else x_col_std,
+                "interaction": interaction_col_name,
+            })
+
         probit_primary_current_row = probit_primary_header_row + len(specs) + 3
 
     # Estimate LPM once here so its coefficients are available to the compact
@@ -2409,7 +2606,7 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
 
             result = panel_lpm_two_way_fe(
                 df_model, "growth_surprise", focal_col,
-                extra_cols=extra_model_cols, design_control_cols=design_cols)
+                extra_cols=extra_model_cols, design_control_cols=design_cols, wild_bootstrap=True)
             audit_diagnostics = [x_col] + _control_diagnostic_cols()
             if interaction_col_name is not None:
                 audit_diagnostics.append("shock_year_dummy")
@@ -2723,6 +2920,11 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
             label = cached["label"]
             result = cached["result"]
             ws_summary.cell(row=row_idx, column=1, value=label)
+            wild_records.append({
+                "row": row_idx, "label": label, "result": result,
+                "model": 1 if interaction_col_name is None else (2 if interaction_col_name == "interaction" else 3),
+                "interaction": interaction_col_name,
+            })
 
             if interaction_col_name is None:
                 ws_summary.cell(row=row_idx, column=2, value=round(result["beta"], 4))
@@ -2785,15 +2987,15 @@ def build_summary(wb, sheet_name, panel_countries, sheet_index):
         input_row = last + 3
 
     assert lpm_current_row <= summary_table_start_row
-    return regression_specs, lpm_cached_results
+    return regression_specs, lpm_cached_results, wild_records
 
 
 wb = openpyxl.Workbook()
 wb.remove(wb.active)
 # First build the main sample, keeping its original audit ranges. Then build
 # the 10-country sheet and append its independent audit blocks.
-regression_specs, lpm_cached_results = build_summary(wb, "summary_20", PANEL_COUNTRIES, 0)
-build_summary(wb, "summary_10", SUMMARY_10_COUNTRIES, 1)
+regression_specs, lpm_cached_results, wild_records_20 = build_summary(wb, "summary_20", PANEL_COUNTRIES, 0)
+regression_specs_10, _, wild_records_10 = build_summary(wb, "summary_10", SUMMARY_10_COUNTRIES, 1)
 
 
 # --- Leave-one-country-out and leave-one-shock-year-out LPM robustness.
@@ -3112,9 +3314,391 @@ write_robustness_sheet("shocks_beta", 1, None, "beta", omit_column="target_year"
 write_robustness_sheet("shocks_gamma1", 2, "interaction", "gamma", omit_column="target_year")
 write_robustness_sheet("shocks_gamma2", 3, "above_x_shock", "gamma", omit_column="target_year")
 
+
+# --- Joint high-/low-exposure LPM and direct tests of beta and gamma slopes.
+def joint_high_low_lpm(df_src, x_col):
+    """Fit the attached joint specification; use one common X scale.
+
+    The high/low split is observation-specific, using lagged X and the
+    same pooled median convention as main model (3). Neither component
+    is standardized separately: doing so would make equal gamma slopes
+    refer to different changes in the original variable.
+    """
+    d = df_src.copy()
+    d["growth_surprise"] = (d["realized_growth_annual_pct"]
+                            - d["forecast_growth_annual_pct"])
+    x = pd.to_numeric(d[x_col], errors="coerce")
+    x = x.where(np.isfinite(x))
+    median, scale = x.median(), x.std()
+    diagnostics = {"median": median, "scale": scale, "n_obs": 0,
+                   "n_clusters": 0, "n_years": 0, "n_latest": 0,
+                   "high_shock": 0, "low_shock": 0, "high_other": 0,
+                   "low_other": 0, "status": ""}
+    try:
+        if not np.isfinite(median) or not np.isfinite(scale) or scale <= 0:
+            raise ValueError("no usable variation in lagged exposure")
+        high = x > median
+        d["x_high"] = (x.where(high, 0.0) / scale).where(x.notna())
+        d["x_low"] = (x.where(~high, 0.0) / scale).where(x.notna())
+        d["x_high_shock"] = d["x_high"] * d["shock_year_dummy"]
+        d["x_low_shock"] = d["x_low"] * d["shock_year_dummy"]
+        focal_cols = ["x_high", "x_low", "x_high_shock", "x_low_shock"]
+        economic_cols, design_cols = _prepare_model_control_terms(
+            d, ["growth_surprise"] + focal_cols, interact_with_shock=True)
+        extra_cols = focal_cols[1:] + economic_cols
+        required = (["growth_surprise", "country", "target_year"] + focal_cols
+                    + economic_cols + design_cols)
+        sample = d.dropna(subset=required).copy()
+        # The source merge already screens nonfinite observations. Check
+        # all numeric design columns as well for a defensible fit.
+        numeric = ["growth_surprise"] + focal_cols + economic_cols + design_cols
+        sample = sample.loc[np.isfinite(sample[numeric]).all(axis=1)]
+        group_high = sample[x_col] > median
+        shock = sample["shock_year_dummy"] == 1
+        diagnostics.update(
+            n_obs=len(sample), n_clusters=sample["country"].nunique(),
+            n_years=sample["target_year"].nunique(),
+            n_latest=int((sample["target_year"] == REQUIRED_ANALYSIS_YEAR).sum()),
+            high_shock=int((group_high & shock).sum()),
+            low_shock=int((~group_high & shock).sum()),
+            high_other=int((group_high & ~shock).sum()),
+            low_other=int((~group_high & ~shock).sum()),
+        )
+        if diagnostics["n_clusters"] < 2:
+            raise ValueError("fewer than two usable country clusters")
+        if min(diagnostics[k] for k in
+               ("high_shock", "low_shock", "high_other", "low_other")) == 0:
+            raise ValueError("one or more exposure-by-shock groups have no observations")
+        if sample["growth_surprise"].gt(0).nunique() < 2:
+            raise ValueError("binary outcome has no variation")
+        if any(sample[col].nunique() < 2 for col in focal_cols):
+            raise ValueError("one or more exposure regressors have no variation")
+        if diagnostics["n_latest"] == 0:
+            raise ValueError(f"no complete-case {REQUIRED_ANALYSIS_YEAR} observations")
+
+        result = panel_lpm_two_way_fe(
+            sample, "growth_surprise", "x_high", extra_cols=extra_cols,
+            design_control_cols=design_cols,
+            linear_contrasts={
+                "gamma_H - gamma_L": {"x_high_shock": 1.0, "x_low_shock": -1.0},
+                "beta_H - beta_L": {"x_high": 1.0, "x_low": -1.0},
+            },
+            require_identified_cols=focal_cols,
+        )
+        assert result["n_obs"] == diagnostics["n_obs"]
+        assert result["n_clusters"] == diagnostics["n_clusters"]
+        terms = [
+            ("beta_H", result),
+            ("beta_L", result["extra"]["x_low"]),
+            ("gamma_H", result["extra"]["x_high_shock"]),
+            ("gamma_L", result["extra"]["x_low_shock"]),
+            ("gamma_H - gamma_L", result["contrasts"]["gamma_H - gamma_L"]),
+            ("beta_H - beta_L", result["contrasts"]["beta_H - beta_L"]),
+        ]
+        estimates = {}
+        critical = _stats.t.ppf(0.975, diagnostics["n_clusters"] - 1)
+        for label, stats in terms:
+            coef, se = float(stats["beta"]), float(stats["se"])
+            if not np.isfinite(coef) or not np.isfinite(se):
+                raise ValueError(f"{label}: nonfinite coefficient or standard error")
+            estimates[label] = {
+                "coef": coef, "se": se,
+                "t": float(stats["t_stat"]), "p": float(stats["p_value"]),
+                "lower": coef - critical * se, "upper": coef + critical * se,
+            }
+        diagnostics["r_squared"] = result["r_squared"]
+        for contrast, status_key in (
+            ("gamma_H - gamma_L", "status"), ("beta_H - beta_L", "beta_status")
+        ):
+            difference = estimates[contrast]
+            if difference["p"] < 0.05 and difference["coef"] > 0:
+                diagnostics[status_key] = "High > low (significant)"
+            elif difference["p"] < 0.05 and difference["coef"] < 0:
+                diagnostics[status_key] = "High < low (significant)"
+            else:
+                diagnostics[status_key] = "Difference not significant"
+        return estimates, diagnostics
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        diagnostics["status"] = diagnostics["beta_status"] = f"Not estimable: {exc}"
+        return {}, diagnostics
+
+
+def write_joint_high_low_sheet(wb, panels):
+    """Report both formal two-sided tests together, with no lower detail tables."""
+    ws = wb.create_sheet("robust_high_low", index=wb.sheetnames.index("source_data") + 1)
+    ws.sheet_view.showGridLines = False
+    widths = [19, 34, 20, 17, 18, 17, 17, 17, 15, 15, 16, 49]
+    for col, width in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(col)].width = width
+
+    def note(row, message, height, title=False):
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=12)
+        cell = ws.cell(row=row, column=1, value=message)
+        cell.font = Font(bold=title, italic=not title, size=14 if title else 10)
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+        ws.row_dimensions[row].height = height
+
+    def headers(row, labels):
+        for col, label in enumerate(labels, 1):
+            cell = ws.cell(row=row, column=col, value=label)
+            cell.font = bold
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+        ws.row_dimensions[row].height = 30
+
+    def values(row, vals, numeric_cols=(), fmt="0.0000", highlight_cols=()):
+        for col, value in enumerate(vals, 1):
+            if value is None or pd.isna(value):
+                continue
+            if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+                continue
+            if isinstance(value, np.generic):
+                value = value.item()
+            cell = ws.cell(row=row, column=col, value=value)
+            if col in numeric_cols:
+                cell.number_format = fmt
+            if col in highlight_cols:
+                cell.font = bold
+                cell.fill = PatternFill(fill_type="solid", fgColor="E7EDF3")
+            if isinstance(value, str):
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
+        ws.row_dimensions[row].height = 30
+
+    note(1, "Robustness: joint high- and low-exposure slopes (two-way FE LPM)", 25, title=True)
+    note(2, "S = 1(positive GDP growth surprise); country and outcome-year FE; "
+         "beta_H X_H + beta_L X_L + gamma_H X_H D + gamma_L X_L D + enabled controls. "
+         f"Shock years: {SHOCK_YEARS_LIST_TEXT}. The standalone D is absorbed by year FE.", 30)
+    note(3, "For each exposure and panel, X_H = X(t-1)/SD(X) above the pooled median and 0 otherwise; "
+         "X_L = X(t-1)/SD(X) at or below it and 0 otherwise. Median and common SD use available "
+         "merged exposure observations before control exclusions, as in the main models. "
+         "Each coefficient is a probability-unit slope per common SD of X.", 32)
+    note(4, CONTROL_SETTING_NOTE + FORECAST_TYPE_SETTING_NOTE +
+         (" All enabled controls also interact with D." if INTERACT_CONTROLS_WITH_SHOCK
+          else " Only exposures interact with D."), 32)
+    note(5, "Direct tests: H0: gamma_H - gamma_L = 0 and H0: beta_H - beta_L = 0. "
+         "For each pair the difference variance is Var(high) + Var(low) - 2 Cov(high, low). "
+         "Inference uses country clustering, G-1 t degrees of freedom, pointwise 95% CIs and two-sided p-values.", 30)
+    note(6, "A significantly positive gamma difference supports a stronger additional shock-year slope; "
+         "a significantly positive beta difference supports a stronger non-shock slope. "
+         "Neither is a test of the total shock-year slope (beta + gamma). Non-rejection is not proof of equality.", 30)
+
+    # Same eight regressions, with beta first and gamma below it.
+    def slope_headers(row, label):
+        headers(row, ["Panel", "Exposure", f"{label} high", f"{label} low",
+                      "High − low", "Clustered SE (diff.)", "95% CI lower",
+                      "95% CI upper", "p (two-sided)", "N obs", "Clusters",
+                      f"{label} test at 5% / status"])
+    slope_headers(8, "Beta")
+    slope_headers(18, "Gamma")
+    order = ["ict_share_gdp", "ai_inv_share", "hs_export_share_gdp", "stock_semis_corr_annual"]
+    row = 9
+    for panel, specs in panels:
+        by_x = {x_col: df for _, df, x_col in specs}
+        for x_col in order:
+            estimates, diag = joint_high_low_lpm(by_x[x_col], x_col)
+            for report_row, term, status in (
+                (row, "beta", "beta_status"), (row + 10, "gamma", "status")
+            ):
+                diff = estimates.get(f"{term}_H - {term}_L", {})
+                values(report_row, [panel, EXPOSURE_LABELS[x_col],
+                    estimates.get(f"{term}_H", {}).get("coef"),
+                    estimates.get(f"{term}_L", {}).get("coef"),
+                    diff.get("coef"), diff.get("se"), diff.get("lower"),
+                    diff.get("upper"), diff.get("p"), diag["n_obs"],
+                    diag["n_clusters"], diag[status]],
+                    numeric_cols=range(3, 10), highlight_cols=(5, 9))
+                if diff:
+                    print(f"  Joint high/low LPM ({panel}, {x_col}): "
+                          f"{term}_H - {term}_L={diff['coef']:.4f}, p={diff['p']:.4f}, "
+                          f"N={diag['n_obs']}, clusters={diag['n_clusters']}")
+                else:
+                    print(f"  [!] Joint high/low LPM ({panel}, {x_col}): {diag[status]}")
+            row += 1
+
+
+
+write_joint_high_low_sheet(wb, [
+    ("Main panel", regression_specs),
+    ("10-country panel", regression_specs_10),
+])
+
+
+def write_wild_summary(wb, source_name, target_name, records):
+    """Clone the original descriptive output and replace regression inference.
+
+    Coefficients, sample statistics and source/audit references are unchanged.
+    Every displayed regression SE and p-value (including enabled controls and
+    CRE between effects) is replaced. Compact stars use empirical bootstrap
+    p-values. Marginal-effect bootstrap SEs and p-values are also listed below
+    the existing report; no regression/audit data or model fits are duplicated.
+    """
+    from copy import deepcopy
+    source = wb[source_name]
+    ws = wb.copy_worksheet(source)
+    ws.title = target_name
+    # openpyxl.copy_worksheet does not copy charts. Copy every chart and
+    # redirect its local worksheet references to the new sheet.
+    old_prefix, new_prefix = f"'{source_name}'!", f"'{target_name}'!"
+    for chart in source._charts:
+        cloned = deepcopy(chart)
+        for series in cloned.series:
+            for field in ("cat", "val", "tx", "xVal", "yVal", "bubbleSize"):
+                data = getattr(series, field, None)
+                if data is not None:
+                    for ref_kind in ("numRef", "strRef", "multiLvlStrRef"):
+                        ref = getattr(data, ref_kind, None)
+                        if ref is not None and getattr(ref, "f", None):
+                            ref.f = ref.f.replace(old_prefix, new_prefix)
+        ws.add_chart(cloned)
+    for row in ws.iter_rows():
+        for cell in row:
+            if cell.data_type == "f":
+                cell.value = cell.value.replace(old_prefix, new_prefix)
+
+    # Inference stats use the fitted estimate as before; only the SE and p
+    # change. Absent (unidentified) between effects remain blank.
+    def write_inference(row, se_column, p_column, stats):
+        wild = stats.get("wild", {})
+        for col, field in ((se_column, "se"), (p_column, "p_value")):
+            value = wild.get(field, np.nan)
+            ws.cell(row=row, column=col).value = (
+                round(float(value), 4) if np.isfinite(value) else None)
+        if wild and wild.get("valid_draws", 0) < WILD_BOOTSTRAP_REPS:
+            print(f"  [!] {target_name}, row {row}: {wild['valid_draws']}/"
+                  f"{WILD_BOOTSTRAP_REPS} valid studentized draws.")
+
+    def selected_stats(record):
+        result, interaction = record["result"], record["interaction"]
+        return result if interaction is None else result["extra"][interaction]
+
+    model_rows = {}
+    assert len(records) == 24
+    for record in records:
+        row, model, result = record["row"], record["model"], record["result"]
+        interaction = record["interaction"]
+        if interaction is None:
+            write_inference(row, 3, 5, result)
+            if model == 4:
+                write_inference(row, 7, 8, result["between"][record["focal_col"]])
+                control_start = 9
+            else:
+                control_start = 6
+        else:
+            write_inference(row, 3, 4, result)
+            write_inference(row, 6, 7, result["extra"][interaction])
+            if model >= 4:
+                write_inference(row, 9, 10, result["between"][record["focal_col"]])
+                write_inference(row, 12, 13, result["between"][interaction])
+                control_start = 14
+            else:
+                control_start = 8
+        for offset, (control, _) in enumerate(_control_output_specs(interaction is not None)):
+            se_col = control_start + 3 * offset + 1
+            write_inference(row, se_col, se_col + 1, result["extra"][control])
+        model_rows[(_clean_var_label(record["label"]), model)] = record
+
+    # Compact coefficient/AME table: recompute significance stars using
+    # unrounded bootstrap p-values, leaving point estimates unchanged.
+    compact_rows = {}
+    for row in range(106, 149):
+        label = ws.cell(row=row, column=1).value
+        if label in EXPOSURE_LABELS.values():
+            compact_rows[label] = row
+    assert len(compact_rows) == 4 and len(model_rows) == 24
+    for (label, model), record in model_rows.items():
+        row = compact_rows[label]
+        stats = selected_stats(record)
+        bw = stats["wild"]
+        ame = stats if model <= 3 else stats["ame"]
+        aw = ame["wild"]
+        ws.cell(row=row, column=1 + model).value = (
+            f"{stats['beta']:.2f}{_academic_stars(bw['p_value'])}")
+        ame_point = ame["beta"] if model <= 3 else ame["effect"]
+        ws.cell(row=row, column=7 + model).value = (
+            f"{ame_point:.2f}{_academic_stars(aw['p_value'])}")
+
+    # Distinguish the reported wild-bootstrap SEs from the original clustered
+    # SE used to studentize the observed test statistic. Retain descriptive
+    # bivariate tests and their method notes verbatim.
+    for record in records:
+        # Locate the preceding model header (the only header immediately
+        # above each consecutive four-row group).
+        row = record["row"]
+        while row > 73 and ws.cell(row=row, column=1).value != "Explanatory variable":
+            row -= 1
+        assert row > 73
+        for cell in ws[row]:
+            value = cell.value
+            if isinstance(value, str):
+                if value.startswith("SE("):
+                    cell.value = "WSE(" + value[3:]
+                elif value.startswith("p("):
+                    cell.value = "Wp(" + value[2:]
+                elif value in ("t(beta)", "z(beta_w)"):
+                    cell.value = "t (cluster SE)"
+    ws["A73"] = "Results panel regression models — wild-cluster bootstrap"
+    ws["A78"] = (
+        "(dependent variable = 1 if growth_surprise > 0, otherwise 0; "
+        "coefficients are probability changes; wild-bootstrap SEs and p-values)"
+    )
+    ws["A106"] = "Regression results — wild-cluster bootstrap"
+    for row in range(117, 149):
+        cell = ws.cell(row=row, column=1)
+        value = cell.value
+        if not isinstance(value, str):
+            continue
+        if value.startswith("Note: Models (1)-(3)"):
+            cell.value = (
+                "Note: Models (1)-(3) are LPM, (4)-(6) CRE probit; B-G coefficients, "
+                "H-M AMEs. Stars use wild-bootstrap p-values: * p<0.10, ** p<0.05, *** p<0.01."
+            )
+        elif "CRE-probit AME standard errors and p-values use the delta method" in value:
+            cell.value = (
+                "     CRE AME inference uses the linearized AME gradient and the same wild country-score draws. "
+                "For interaction models the AME is the average partial effect of the reported regressor."
+            )
+        elif value.startswith("Standard errors in every LPM"):
+            cell.value = (
+                f"Wild-cluster bootstrap: {WILD_BOOTSTRAP_REPS:,} Webb six-point draws, "
+                f"seed {WILD_BOOTSTRAP_SEED}; one independent weight per country. WSE = SD of bootstrap estimates."
+            )
+        elif value.startswith("     This allows arbitrary heteroskedasticity"):
+            cell.value = (
+                "     LPM: exact unrestricted residual bootstrap. CRE: one-step unrestricted integrated-likelihood "
+                "score bootstrap (fixed information); no nonlinear refits or null-imposed bootstrap."
+            )
+        elif value.startswith("     LPM p-values use a t distribution"):
+            cell.value = (
+                "     Wp = two-sided centered bootstrap-t p-value. Reported t uses the original clustered SE; "
+                "each bootstrap draw uses its own cluster sandwich studentizer. Small-cluster inference is approximate."
+            )
+        elif "coefficients, clustered SEs and p-values." in value:
+            cell.value = value.replace("clustered SEs and p-values", "wild-bootstrap SEs and p-values")
+
+    # The original compact AME table shows effects and stars, not SEs. Add
+    # just their bootstrap SEs and p-values below the existing CRE results.
+    row = ws.max_row + 3
+    ws.cell(row=row, column=1, value="Wild-bootstrap inference for the compact AMEs").font = Font(bold=True, size=12)
+    header = row + 1
+    ws.cell(row=header, column=1, value="Exposure").font = bold
+    for model in range(1, 7):
+        ws.cell(row=header, column=2 * model, value=f"({model}) WSE").font = bold
+        ws.cell(row=header, column=2 * model + 1, value=f"({model}) Wp").font = bold
+    for i, label in enumerate(compact_rows, header + 1):
+        ws.cell(row=i, column=1, value=label)
+        for model in range(1, 7):
+            stats = selected_stats(model_rows[(label, model)])
+            ame = stats if model <= 3 else stats["ame"]
+            write_inference(i, 2 * model, 2 * model + 1, ame)
+    print(f"  Created {target_name}: 24 model estimates with wild-bootstrap inference.")
+
+
+write_wild_summary(wb, "summary_20", "summary_20_wild", wild_records_20)
+write_wild_summary(wb, "summary_10", "summary_10_wild", wild_records_10)
+
 assert wb.sheetnames == ["summary_20", "summary_10", "data_regr", "source_data",
-                         "robust_beta", "robust_gamma1", "robust_gamma2",
-                         "shocks_beta", "shocks_gamma1", "shocks_gamma2"], wb.sheetnames
+                         "robust_high_low", "robust_beta", "robust_gamma1", "robust_gamma2",
+                         "shocks_beta", "shocks_gamma1", "shocks_gamma2",
+                         "summary_20_wild", "summary_10_wild"], wb.sheetnames
 wb.calculation.fullCalcOnLoad = True
 wb.calculation.forceFullCalc = True
 
