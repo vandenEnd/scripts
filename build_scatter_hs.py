@@ -15,8 +15,10 @@ The six leave-one-out robustness sheets continue to use only the main
 (20-country) sample. A seventh robustness sheet, robust_high_low, reports
 the joint high-/low-exposure LPM and formal gamma_H - gamma_L and
 beta_H - beta_L tests for each of the four exposures in both country panels.
-The robust_* sheets contain four leave-one-country-out charts and their
-data. robust_beta reports beta in model (1), robust_gamma1 reports the
+The country-omission robust_* sheets contain four leave-one-country-out
+charts and their data, omitting every country in the main panel once, in
+alphabetical ISO-2 order (20 deletion estimates plus the full sample).
+robust_beta reports beta in model (1), robust_gamma1 reports the
 shock-interaction gamma in model (2), and robust_gamma2 reports the
 above-median/shock-interaction gamma in model (3). All use country-clustered
 95% t confidence intervals and the corresponding model's controls, fixed
@@ -163,9 +165,11 @@ LOAD_COUNTRIES = list(dict.fromkeys(PANEL_COUNTRIES + SUMMARY_10_COUNTRIES))
 
 
 # ----------------------------------------------------------------------
-# USER OPTION: Countries omitted one at a time in the LPM robustness test
+# Countries omitted one at a time in the LPM robustness test
 # ----------------------------------------------------------------------
-ROBUSTNESS_OMIT_COUNTRIES = ["AT", "BE", "DE", "ES", "FI", "FR", "IE", "IT", "NL", "PT"]
+# Always omit every country in the main panel once, in alphabetical
+# ISO-2 order. Automatically follows any user changes to PANEL_COUNTRIES.
+ROBUSTNESS_OMIT_COUNTRIES = sorted(PANEL_COUNTRIES)
 
 
 # ----------------------------------------------------------------------
@@ -3080,7 +3084,11 @@ def build_robustness_chart(ws, title, first_row, last_row, coefficient_name,
     chart = LineChart()
     chart.title = title
     chart.style = 13
-    chart.width = 18.5
+    # Give the 20-country plots more horizontal space for 21 tick labels
+    # (including Full sample). The shock-year plots keep their old size.
+    country_chart = omission_label == "Country omitted"
+    wide_country_chart = country_chart and (last_row - first_row > 10)
+    chart.width = 31.0 if wide_country_chart else 18.5
     chart.height = 8.5
     chart.legend.position = "b"
     chart.y_axis.title = f"Coefficient {coefficient_name}"
@@ -3213,6 +3221,7 @@ def write_robustness_sheet(sheet_name, model_number, interaction_col_name, coeff
     """Write four leave-one-out coefficient plots and their estimates."""
     year_test = omit_column == "target_year"
     omitted_values = sorted(SHOCK_YEARS) if year_test else ROBUSTNESS_OMIT_COUNTRIES
+    wide_country_charts = not year_test and len(omitted_values) > 10
     omission_label = "Shock year omitted" if year_test else "Country omitted"
     unit = "shock year" if year_test else "country"
     omitted_description = ("outcome year (all countries and forecast vintages/horizons)"
@@ -3250,10 +3259,14 @@ def write_robustness_sheet(sheet_name, model_number, interaction_col_name, coeff
     if year_test:
         method_note += " Other shock years retain their shock status."
         coef_note += f" Omitting {REQUIRED_ANALYSIS_YEAR} intentionally removes that outcome year."
+    else:
+        method_note += f" All {len(omitted_values)} main-panel countries are omitted once, individually."
     ws.cell(row=3, column=1, value=method_note).font = Font(italic=True, size=10)
     ws.cell(row=4, column=1, value=coef_note).font = Font(italic=True, size=10)
 
-    for col_idx in range(1, 18):
+    # Keep the same two-by-two layout while widening the country charts.
+    # The right-hand plots are anchored at N, leaving a gap after the left.
+    for col_idx in range(1, 28 if wide_country_charts else 18):
         ws.column_dimensions[get_column_letter(col_idx)].width = 13
     ws.column_dimensions["A"].width = 16
     ws.column_dimensions["J"].width = 17
@@ -3303,7 +3316,8 @@ def write_robustness_sheet(sheet_name, model_number, interaction_col_name, coeff
               f"N={full_values[6]}, clusters={full_values[7]}")
         chart = build_robustness_chart(ws, title, first_row, last_row, coefficient_name,
                                        omission_label=omission_label)
-        ws.add_chart(chart, anchor)
+        chart_anchor = anchor.replace("J", "N", 1) if wide_country_charts else anchor
+        ws.add_chart(chart, chart_anchor)
         robustness_row = last_row + 2
 
 
